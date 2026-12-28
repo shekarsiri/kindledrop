@@ -2,6 +2,8 @@
 
 A native Mac app for the books on a Kindle Scribe connected by USB, written in the [Blood programming language](https://blood-lang.org). Browse them by cover, send new ones, sort them into folders, clean up duplicates, and delete books with a way back.
 
+**[Download KindleDrop for Mac](https://github.com/shekarsiri/kindledrop/releases/latest/download/KindleDrop.dmg)** (1.3 MB, Apple silicon, macOS 26 or newer). macOS asks for one extra step the first time, see [Install](#install).
+
 ![The library, with one book selected](docs/library.png)
 
 - **Browse** by cover or as a list; search, filter by format or folder, and open a series to see which numbers are missing.
@@ -22,7 +24,7 @@ It works only with files on the device: no account, no network, and no removal o
 
 You need a Mac with Apple silicon and macOS 26 or newer. The app was made with and tested on one Kindle Scribe; other Kindles that connect by MTP (they don't appear as a disk in Finder) may work but are untested. Older Kindles that appear as a disk are not supported.
 
-1. Download the zip from the [latest release](../../releases/latest) and move KindleDrop to Applications.
+1. Download [KindleDrop.dmg](https://github.com/shekarsiri/kindledrop/releases/latest/download/KindleDrop.dmg), open it, and drag KindleDrop to Applications. The [latest release](../../releases/latest) also has a zip.
 2. The app isn't notarized by Apple, so macOS blocks it the first time. Open it once, then choose **Open Anyway** under System Settings, Privacy & Security.
 3. Connect the Kindle and unlock it. Close other apps that use it, such as Calibre, Android File Transfer or Send to Kindle: only one can at a time.
 
@@ -48,7 +50,7 @@ You need [Blood](https://github.com/anomalyco/blood) 0.0.25, Xcode Command Line 
 ```sh
 ./bundle.sh                  # builds build/KindleDrop.app
 tests/run.sh                 # every test; needs no Kindle
-./release.sh                 # tests, builds and packs the zip for a release
+./release.sh                 # tests, builds and packs the disk image and zip for a release
 ./shots.sh FOLDER            # draws every screen with sample books (build kindledrop_blood.preview.main first)
 ```
 
