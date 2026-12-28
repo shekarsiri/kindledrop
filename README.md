@@ -8,6 +8,7 @@ A native Mac app for the books on a Kindle Scribe connected by USB, written in t
 
 - **Browse** by cover or as a list; search, filter by format or folder, and open a series to see which numbers are missing.
 - **Send** books by dropping them on the window. Each copy is read back and compared byte for byte.
+- **Convert** EPUB books, which a Kindle doesn't show when they come by USB, to AZW3: by itself when you send one, or with "Make readable on Kindle" for those already there.
 - **Move** several books to another folder at once. Books you've started reading stay where they are, so you keep your place.
 - **Clean up** identical copies, or compare two versions of a book and keep one.
 - **Repair** books saved with the wrong ending, such as `Dune.epub.txt`, which the Kindle opens as plain text.
@@ -36,10 +37,11 @@ Keys: arrows to move between books, ⌘F search, ⌘O send books, ⌘R read the 
 
 [Blood](https://github.com/anomalyco/blood) is a young general-purpose language that compiles to native code. KindleDrop is a complete desktop app in it, in case you want to see what one looks like:
 
-- **The whole window is Blood**, about 4,500 lines using its `ui` package: covers, lists, dialogs, search, keyboard and dark mode. There is no web view, and the finished program is 2.3 MB.
+- **The whole window is Blood**, about 4,500 lines using its `ui` package: covers, lists, dialogs, search, keyboard and dark mode. There is no web view, and the finished program is 3.6 MB.
 - **The Kindle is a service.** The app reaches it only through `Device` in `device.blood`. The tests swap in a pretend Kindle that can fail, stay locked or be unplugged, and they click the real buttons.
 - **Screens are drawn without a window.** `shots.sh` renders every screen to an image, which is how the pictures above were made.
-- **C where it helps.** About 3,000 lines of C and Objective-C talk to libmtp and macOS, called from Blood through its foreign function interface.
+- **So is the converter**, about 1,600 lines: the zip, the web pages, the pictures and the AZW3 file. A strange book is a good test of a language that checks every index.
+- **C where it helps.** About 3,100 lines of C and Objective-C talk to libmtp and macOS, called from Blood through its foreign function interface.
 
 Good places to start reading: `app.blood` for what each action does, `view.blood` for the window, and `window_tests.blood` for the tests. Blood is still pre-alpha and changes often, so this project is pinned to version 0.0.25.
 
@@ -59,6 +61,7 @@ An app you build runs on the macOS version its Homebrew libraries were made for,
 ## What it can change on the Kindle
 
 - **Sending** adds a book to `documents/Downloads`, or to the folder you choose. It never overwrites a file. Each copy is read back and compared byte for byte before it says "checked".
+- **Converting** needs no other program. It makes an AZW3 on the Mac, in a second copy of the app so that a strange book can't close the window, and sends that; an EPUB that is already on the Kindle stays there. The Kindle may list a converted book under Documents instead of Books. Text, chapters, links, pictures and styles are kept; embedded fonts and SVG drawings are not. A book with copy protection, or with a damaged page, is refused.
 - **A copy that stopped part way** is removed when you try again, but only if the app noted starting that very copy, and the file is exactly the beginning of the book being sent.
 - **Deleting** first copies the book to `~/KindleDrop/Deleted Books` and compares it with the Kindle, then deletes that one file. The app notes which folder it came from, and "Put back" on the Deleted books page returns it there, then moves the Mac copy to the Mac's Bin. Books deleted before version 0.4.0 have no such note and go to `documents/Downloads`. Only `kindle_remove.c` contains code that can delete, and only `kindle_move.c` can copy within the Kindle or make folders; `tests/run.sh` checks both.
 - **Making books readable** moves books from outside `documents`, which the Kindle doesn't show, to a folder in `documents` with the same name. The Kindle refuses to move files itself, so the app has it copy the book, compares every byte, and only then removes the original. Of several copies, one is moved; the others stay. A move that was interrupted is remembered and can be finished.
@@ -92,6 +95,7 @@ Series come from the file and folder names, or from inside the book. Their names
 | `kindle_extras.c` | Compare identical copies and remove the extra ones |
 | `kindle_traces.c` | Find which books have a reading place, highlights or handwriting |
 | `kindle_details.c`, `book_parse.c` | Covers, titles and authors from inside the books |
+| `convert.blood`, `epub.blood`, `page.blood`, `azw3.blood` | Make an AZW3 from an EPUB: the pages, styles, pictures and links; the zip and its lists; reading web pages, broken ones too; and writing the file |
 | `mac_files.c`, `mac_window.m` | Where files go on the Mac; drops, the Mac's Bin, held keys, light or dark, remembered choices |
 | `mac_deleted.c` | Notes where deleted books came from; the place for repairs |
 | `device.blood` | Connects Blood to the C code through a `Device` service that tests replace |
@@ -99,6 +103,7 @@ Series come from the file and folder names, or from inside the book. Their names
 | `app.blood` | What the window remembers and what each action does |
 | `view.blood`, `shelf.blood`, `main.blood` | Draw the window, draw the books, and run the app |
 | `probe.blood`, `trial.blood` | Print the library; try sending, moving, cleaning up and deleting on a real Kindle with "KindleDrop Test" files |
+| `convert_try.blood` | Convert files, or damaged ones, without the window |
 | `preview.blood`, `shots.sh` | Draw the screens to images |
 | `design/icon.m` | Draws the app icon |
 

@@ -5,8 +5,8 @@ Package {
     version: "0.4.0"
     entry: "kindledrop_blood.main"
     toolchain: "0.0.25"
-    caps: [.Stdio, .Clock, .Env]
-    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }]
+    caps: [.Stdio, .Clock, .Env, .Fs, .Process]
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }, Dep { name: "html", source: .Blood }, Dep { name: "image", source: .Blood }]
     ffi: Ffi {
         symbols: ["kd_*", "kl_*", "ks_*", "kr_*", "km_*", "ke_*", "kt_*", "kc_*", "ku_*", "kw_*", "mb_*", "bp_*"]
         macos: Link {

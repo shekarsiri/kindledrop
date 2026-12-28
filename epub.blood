@@ -1,0 +1,278 @@
+/// An EPUB: a zip of web pages, with a list of its files, their order and what the book is called.
+namespace kindledrop_blood.epub
+
+pub const MAX_TEXT: u64 = 25_165_824
+pub const MAX_LIST: u64 = 6_291_456
+pub const MAX_PICTURE: u64 = 25_165_824
+const MAX_DIRECTORY: u64 = 16_777_216
+
+@derive(Copy, Eq, Show) pub struct NotOne {}
+
+// ---- The zip. Careless ones are read too: names in any case, and the first of two alike. ----
+
+struct Part { method: u64, packed: u64, plain: u64, at: u64, locked: bool }
+pub struct Zip { priv data: Vec<u8>, priv parts: Vec<Part>, priv names: Map<str, u64> }
+
+fn le16(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 }
+fn le32(b: [u8], at: u64) -> u64 { le16(b, at) | le16(b, at + 2) << 16 }
+
+/// Where the list of files is, from the record at the end.
+fn directory(b: [u8]) -> (u64, u64) fails { NotOne } {
+    if b.len() < 22 { fail NotOne {} }
+    let i = b.len() - 22
+    let lowest = std.num.max(b.len(), 65558) - 65558
+    loop {
+        if le32(b, i) == 0x06054b50 {
+            let len = le32(b, i + 12)
+            let at = le32(b, i + 16)
+            if len > 0 && len <= MAX_DIRECTORY && at + len <= i { return (at, len) }
+        }
+        if i == lowest { fail NotOne {} }
+        i -= 1
+    }
+}
+
+pub fn Zip.open(move data: Vec<u8>) -> Zip fails { NotOne } {
+    let parts: Vec<Part> = []
+    let names = Map.new<str, u64>()
+    {
+        let (at, len) = directory(data)?
+        let d: [u8] = data[at..at + len]
+        let i: u64 = 0
+        while i + 46 <= d.len() && le32(d, i) == 0x02014b50 {
+            let n = le16(d, i + 28)
+            if i + 46 + n > d.len() { break }
+            let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(d[i + 46..i + 46 + n]))
+            if !names.contains(name) { names.insert(move name, parts.len()) }
+            parts.push(Part { method: le16(d, i + 10), packed: le32(d, i + 20), plain: le32(d, i + 24), at: le32(d, i + 42), locked: (le16(d, i + 8) & 1) == 1 })
+            i += 46 + n + le16(d, i + 30) + le16(d, i + 32)
+        }
+    }
+    Zip { data, parts, names }
+}
+
+fn Zip.part(z: Zip, path: str) -> Option<u64> {
+    let i = z.names.lookup(std.text.ascii_lower_str(path))?
+    if z.parts[i].locked { .None } else { .Some(i) }
+}
+
+pub fn Zip.has(z: Zip, path: str) -> bool { z.part(path) is .Some(_) }
+
+/// A whole file; nothing when it isn't there, is damaged or is larger than `most`.
+pub fn Zip.read(z: Zip, path: str, most: u64) -> Option<Vec<u8>> {
+    let p = z.parts[z.part(path)?]
+    if p.packed > most || p.plain > most || p.plain == 0 || p.at + 30 > z.data.len() || le32(z.data, p.at) != 0x04034b50 { return .None }
+    let from = p.at + 30 + le16(z.data, p.at + 26) + le16(z.data, p.at + 28)
+    if from + p.packed > z.data.len() { return .None }
+    let packed: [u8] = z.data[from..from + p.packed]
+    let out: Vec<u8> = if p.method == 0 { packed.to_vec() } else if p.method == 8 { std.compress.deflate.inflate_raw(packed, p.plain) ?? [] } else { [] }
+    // Cut short by damage is as bad as not there.
+    if out.len() == p.plain { .Some(out) } else { .None }
+}
+
+// ---- Paths ----
+
+fn hex_digit(b: u8) -> bool { std.enc.HEX_VALUES[b.to_u64()] < 16 }
+
+/// `href` seen in the file `base`, as a path in the zip: undoes "%20" and "../", and leaves "#…" out.
+pub fn resolve(base: str, href: str) -> str {
+    let h: [u8] = href
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    if !h.is_empty() && h[0] == '/' { i = 1 } else if std.bytes.rfind_byte(std.bytes.of_str(base).view_of(), '/') is .Some(at) { out = std.bytes.of_str(base[0..at + 1]) }
+    while i < h.len() && h[i] != '#' {
+        let fresh = out.is_empty() || out[out.len() - 1] == '/'
+        if fresh && h[i] == '.' && i + 1 < h.len() && h[i + 1] == '/' { i += 2; continue }
+        if fresh && h[i] == '.' && i + 2 < h.len() && h[i + 1] == '.' && h[i + 2] == '/' {
+            if !out.is_empty() { out.truncate(out.len() - 1) }
+            while !out.is_empty() && out[out.len() - 1] != '/' { out.truncate(out.len() - 1) }
+            i += 3
+            continue
+        }
+        if h[i] == '%' && i + 2 < h.len() && hex_digit(h[i + 1]) && hex_digit(h[i + 2]) {
+            out.push(std.enc.HEX_VALUES[h[i + 1].to_u64()] * 16 + std.enc.HEX_VALUES[h[i + 2].to_u64()])
+            i += 3
+        } else { out.push(h[i]); i += 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The "#…" of a link, with the "#"; empty when it has none.
+pub fn place_in(href: str) -> str { match href.find("#") ?? href.len() { at => href[at..].clone() } }
+
+// ---- What the book says about itself ----
+
+pub struct Item { id: str, path: str, kind: str, about: str }
+pub struct Info {
+    title: str = "", publisher: str = "", date: str = "", language: str = "", source: str = "", cover: str = "", contents: str = ""
+    authors: Vec<str> = [], items: Vec<Item> = [], pages: Vec<str> = []
+}
+
+/// Text with runs of white space made into one space, of less than `cap` bytes, never cutting a character.
+pub fn tidy(text: str, cap: u64) -> str {
+    let out: Vec<u8> = []
+    let s: [u8] = text
+    let i: u64 = 0
+    while i < s.len() && out.len() + 5 < cap {
+        let gap = s[i] <= 32
+        if !(gap && (out.is_empty() || out[out.len() - 1] == ' ')) { out.push(if gap { ' ' } else { s[i] }) }
+        i += 1
+    }
+    while !out.is_empty() && out[out.len() - 1] == ' ' { out.truncate(out.len() - 1) }
+    if out.len() + 6 >= cap {
+        while !out.is_empty() && (out[out.len() - 1] & 0xC0) == 0x80 { out.truncate(out.len() - 1) }
+        if !out.is_empty() && out[out.len() - 1] >= 0xC0 { out.truncate(out.len() - 1) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn has(s: str, part: str) -> bool { std.text.ascii_lower_str(s).contains(part) }
+
+/// A shop's copy protection. Fonts alone are often scrambled in books that are free to use.
+pub fn Zip.is_protected(z: Zip) -> bool {
+    if z.has("META-INF/rights.xml") || z.has("META-INF/sinf.xml") { return true }
+    let .Some(b) = z.read("META-INF/encryption.xml", MAX_LIST) else { return false }
+    let .Ok(d) = try kindledrop_blood.page.read_list(b) else { return false }
+    for n in 0..d.nodes.len() {
+        if !d.is(n, "EncryptionMethod") { continue }
+        let how = d.attr(n, "Algorithm")
+        if !how.is_empty() && !how.contains("idpf.org/2008/embedding") && !how.contains("ns.adobe.com/pdf/enc#RC") { return true }
+    }
+    false
+}
+
+/// Reads the list of files that "container.xml" names.
+pub fn Zip.info(z: Zip) -> Info fails { NotOne } {
+    let .Some(box) = z.read("META-INF/container.xml", MAX_LIST) else { fail NotOne {} }
+    let .Ok(c) = try kindledrop_blood.page.read_list(box) else { fail NotOne {} }
+    let opf = ""
+    for n in 0..c.nodes.len() { if opf.is_empty() && c.is(n, "rootfile") { opf = c.attr(n, "full-path") } }
+    let .Some(list) = z.read(opf, MAX_LIST) else { fail NotOne {} }
+    let .Ok(d) = try kindledrop_blood.page.read_list(list) else { fail NotOne {} }
+
+    let b = Info {}
+    let unique = d.attr(0, "unique-identifier")
+    let cover = ""
+    let contents = ""
+    // Nodes are numbered in reading order.
+    for n in 0..d.nodes.len() {
+        if d.nodes[n].kind != .Element { continue }
+        if d.is(n, "title") { if b.title.is_empty() { b.title = tidy(d.content(n), 512) } }
+        else if d.is(n, "publisher") { if b.publisher.is_empty() { b.publisher = tidy(d.content(n), 256) } }
+        else if d.is(n, "language") { if b.language.is_empty() { b.language = tidy(d.content(n), 32) } }
+        else if d.is(n, "date") { if b.date.is_empty() { b.date = tidy(d.content(n), 64) } }
+        else if d.is(n, "identifier") { if b.source.is_empty() || (!unique.is_empty() && d.attr(n, "id") == unique) { b.source = tidy(d.content(n), 256) } }
+        else if d.is(n, "creator") {
+            let role = d.attr(n, "role")
+            let name = tidy(d.content(n), 512)
+            if (role.is_empty() || std.text.eq_ignore_ascii_case(role, "aut")) && !name.is_empty() { b.authors.push(name) }
+        }
+        else if d.is(n, "meta") { if std.text.eq_ignore_ascii_case(d.attr(n, "name"), "cover") { cover = d.attr(n, "content") } }
+        else if d.is(n, "item") {
+            let href = d.attr(n, "href")
+            if !href.is_empty() { b.items.push(Item { id: d.attr(n, "id"), path: resolve(opf, href), kind: d.attr(n, "media-type"), about: d.attr(n, "properties") }) }
+        }
+        else if d.is(n, "spine") { contents = d.attr(n, "toc") }
+    }
+    for n in 0..d.nodes.len() {
+        if !d.is(n, "itemref") { continue }
+        let id = d.attr(n, "idref")
+        if id.is_empty() { continue }
+        // Some books use one id for several pages: each time, take the next that isn't in yet.
+        for i in b.items { if i.id == id && (has(i.kind, "html") || has(i.path, "htm")) && !b.pages.contains(i.path) { b.pages.push(i.path.clone()); break } }
+    }
+    if b.pages.is_empty() { fail NotOne {} }
+    let sure = false
+    for i in b.items {
+        if i.about.contains("nav") { b.contents = i.path.clone() }
+        if !std.text.ascii_lower_str(i.kind).starts_with("image/") || has(i.kind, "svg") { continue }
+        let chosen = (!cover.is_empty() && (i.id == cover || i.path == cover)) || i.about.contains("cover-image")
+        if chosen || (!sure && b.cover.is_empty() && (has(i.id, "cover") || has(i.path, "cover"))) { b.cover = i.path.clone(); if chosen { sure = true } }
+    }
+    // The older table of contents is simpler, so it is used when there are both.
+    let older = ""
+    for i in b.items { if older.is_empty() && !contents.is_empty() && i.id == contents { older = i.path.clone() } }
+    for i in b.items { if older.is_empty() && has(i.kind, "dtbncx") { older = i.path.clone() } }
+    if !older.is_empty() { b.contents = older }
+    b
+}
+
+// ---- Table of contents ----
+
+/// `parent` is the number of the chapter it is under.
+pub struct Chapter { label: str, to: str, depth: u64, parent: Option<u64> }
+
+fn chapter(label: str, from: str, href: str, depth: u64, parent: Option<u64>) -> Chapter {
+    Chapter { label: if label.is_empty() { "…" } else { label.clone() }, to: "${resolve(from, href)}${place_in(href)}", depth, parent }
+}
+
+fn read_points(d: kindledrop_blood.page.Doc, from: str, into: u64, depth: u64, parent: Option<u64>, mut out: Vec<Chapter>) {
+    let n = d.nodes[into].first
+    while n != kindledrop_blood.page.NONE {
+        if d.is(n, "navMap") { read_points(d, from, n, depth, parent, mut out) }
+        if d.is(n, "navPoint") {
+            let label = ""
+            let href = ""
+            let c = d.nodes[n].first
+            while c != kindledrop_blood.page.NONE {
+                if d.is(c, "navLabel") { label = tidy(d.content(c), 400) }
+                if d.is(c, "content") { href = d.attr(c, "src") }
+                c = d.nodes[c].next
+            }
+            let own = out.len()
+            out.push(chapter(label, from, href, depth, parent))
+            if depth < 8 { read_points(d, from, n, depth + 1, .Some(own), mut out) }
+        }
+        n = d.nodes[n].next
+    }
+}
+
+fn first_link(d: kindledrop_blood.page.Doc, under: u64) -> str {
+    let a = under
+    while a != kindledrop_blood.page.NONE {
+        if d.is(a, "a") { let href = d.attr(a, "href"); if !href.is_empty() { return href } }
+        a = d.after(a, under)
+    }
+    ""
+}
+
+fn read_items(d: kindledrop_blood.page.Doc, from: str, ol: u64, depth: u64, parent: Option<u64>, mut out: Vec<Chapter>) {
+    let li = d.nodes[ol].first
+    while li != kindledrop_blood.page.NONE {
+        if d.is(li, "li") {
+            let more = kindledrop_blood.page.NONE
+            let label = ""
+            let href = ""
+            let c = d.nodes[li].first
+            while c != kindledrop_blood.page.NONE {
+                if d.is(c, "ol") { more = c }
+                else if label.is_empty() && d.nodes[c].kind == .Element { label = tidy(d.content(c), 400); if href.is_empty() { href = first_link(d, c) } }
+                c = d.nodes[c].next
+            }
+            if more != kindledrop_blood.page.NONE && href.is_empty() { href = first_link(d, more) }
+            let own = out.len()
+            out.push(chapter(label, from, href, depth, parent))
+            if more != kindledrop_blood.page.NONE && depth < 8 { read_items(d, from, more, depth + 1, .Some(own), mut out) }
+        }
+        li = d.nodes[li].next
+    }
+}
+
+/// The chapters, in reading order. A book without a list gets one chapter with its title.
+pub fn Zip.chapters(z: Zip, b: Info) -> Vec<Chapter> {
+    let out: Vec<Chapter> = []
+    if z.read(b.contents, MAX_LIST) is .Some(list) {
+        if (try kindledrop_blood.page.read_list(list)) is .Ok(d) {
+            if d.is(0, "ncx") { read_points(d, b.contents, 0, 0, .None, mut out) }
+            for n in 0..d.nodes.len() {
+                if !out.is_empty() || !d.is(n, "nav") { continue }
+                let what = d.attr(n, "type")
+                if !what.is_empty() && what != "toc" { continue }
+                let c = d.nodes[n].first
+                while c != kindledrop_blood.page.NONE { if d.is(c, "ol") { read_items(d, b.contents, c, 0, .None, mut out) }; c = d.nodes[c].next }
+            }
+        }
+    }
+    if out.is_empty() { out.push(Chapter { label: b.title.clone(), to: b.pages[0].clone(), depth: 0, parent: .None }) }
+    out
+}

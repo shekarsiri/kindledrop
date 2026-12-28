@@ -197,7 +197,8 @@ fn delete(mut s: kindledrop_blood.State) -> u8 needs { kindledrop_blood.Device, 
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
-    provide { ui.desktop.Host.Live, kindledrop_blood.Kindle, kindledrop_blood.Device.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, ui.desktop.Host.Live, kindledrop_blood.Kindle, kindledrop_blood.Device.Live } {
+        if kindledrop_blood.convert.asked() is .Some(code) { return code }
         let args = std.os.args()
         if args.len() == 0 { say("usage: trial send FILE... | trial move | trial shelve FOLDER | trial repair | trial back | trial look | trial clean | trial delete | trial wipe")?; return 2 }
         let s = kindledrop_blood.State {}

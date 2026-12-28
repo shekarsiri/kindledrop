@@ -18,8 +18,19 @@ static Mem load(const char *dir, const char *name) {
 }
 static BpBook look(const char *name, Mem *m) { BpBook b; BpSource s = {.size = m->n, .read = mem_read, .ctx = m}; bp_read(name, &s, &b); return b; }
 
+/* A book the converter made: the title, the authors and the cover must be found in it. */
+static int made(const char *dir, const char *name) {
+    Mem m = load(dir, name);
+    BpBook b = look(name, &m);
+    CHECK(!strcmp(b.title, "Whole & “Únique”") && strstr(b.author, "Ann Author") && strstr(b.author, "Bo Writer") && b.cover);
+    if (b.cover) CGImageRelease(b.cover);
+    free(m.b);
+    return failures != 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
+    if (argc == 4 && !strcmp(argv[1], "made")) return made(argv[2], argv[3]);
     static const char *const NAMES[] = {"meta.epub", "page.epub", "book.azw3", "second.pdf", "blank.pdf"};
     Mem m[5];
     BpBook b[5];

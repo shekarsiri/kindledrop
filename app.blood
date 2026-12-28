@@ -22,6 +22,8 @@ namespace kindledrop_blood
     /// On the pages of deleted books, and of books with the wrong ending.
     BringBack { file: str }, BringAllBack, Bin { file: str }, ShowDeleted
     Repair { path: str }, RepairAll
+    /// Makes readable copies of the EPUB books that are marked, or of the selected one.
+    Convert
     /// `AskMove` is for every book outside documents, `MoveOne` for the selected one.
     AskMove, MoveAll, MoveOne
     /// `AskClean` is for every identical copy. `Choose` opens the versions of one book, `Keep`
@@ -34,7 +36,7 @@ namespace kindledrop_blood
 @derive(Eq, Copy) pub enum Step { Left, Right, Up, Down }
 
 pub enum JobState { Waiting, Copying { sent: u64 }, Checking, Done, Skipped { why: str }, Failed { why: str, again: bool } }
-@derive(Copy, Eq) pub enum JobKind { Send, Move, Clean, Delete, Save, Repair }
+@derive(Copy, Eq) pub enum JobKind { Send, Move, Clean, Delete, Save, Repair, Convert }
 
 /// One book in the panel on the right. `path` is on the Kindle, but for `Send` it is on the Mac.
 /// `folder` is where the book goes: "documents/Kids" on the Kindle, or for `Save` a folder on the
@@ -48,7 +50,8 @@ pub struct Job {
     extras: Vec<str> = [], each: u64 = 0
     /// For `Repair`: 0 copying to the Mac, 1 sending it under its right name, 2 deleting the old one.
     /// `begun` is false while a step waits for the Kindle.
-    step: u64 = 0, begun: bool = false
+    /// For `Convert`, and for `Send` when `convert` is true: 0 copying the EPUB to the Mac, 1 making the AZW3, 2 sending that.
+    step: u64 = 0, begun: bool = false, convert: bool = false
 }
 
 /// The question in front of the window. It is about these books and no others, whatever changes behind it.
@@ -250,7 +253,7 @@ fn still_there(l: Library, paths: Vec<str>) -> Vec<str> { [own(x) for x in paths
 
 /// What the panel says about a book that was not reached.
 fn not_done(kind: JobKind) -> str {
-    match kind { .Send => "Not sent", .Move => "Not moved", .Clean => "Not cleaned up", .Delete => "Not deleted", .Save => "Not saved", .Repair => "Not repaired" }
+    match kind { .Send => "Not sent", .Move => "Not moved", .Clean => "Not cleaned up", .Delete => "Not deleted", .Save => "Not saved", .Repair => "Not repaired", .Convert => "Not converted" }
 }
 
 /// Starts the step a repair is at. False while the Kindle is in use.
@@ -258,6 +261,19 @@ fn begin_repair(j: Job) -> bool needs { Device } {
     if j.step == 0 { Device.save(j.path, j.size, Device.repair_place(j.rename)) }
     else if j.step == 1 { Device.send(Device.repair_place(j.rename), j.folder, j.rename, false) }
     else { Device.delete(j.path, j.size, j.title, j.author) }
+}
+
+/// Starts the step a conversion is at. False while the Kindle, or the converter, is in use.
+fn begin_convert(j: Job, folder: str) -> bool needs { Device } {
+    if j.step == 0 { Device.save(j.path, j.size, Device.repair_place(j.name)) }
+    else if j.step == 1 { Device.convert(if j.kind is .Send { own(j.path) } else { Device.repair_place(j.name) }, Device.repair_place(j.rename)) }
+    else { Device.send(Device.repair_place(j.rename), folder, j.rename, false) }
+}
+
+/// Removes what a conversion left on the Mac. The book it was made from stays where it is.
+fn end_convert(j: Job) needs { Device } {
+    if !(j.kind is .Send) { Device.repair_done(j.name) }
+    Device.repair_done(j.rename)
 }
 
 /// Starts the next waiting book, or ends the run when none is left.
@@ -284,7 +300,15 @@ fn next_job(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Device } {
             }
             .Send => {
                 let folder = if !j.folder.is_empty() { own(j.folder) } else { on_kindle_at(s.dest) }
-                started = Device.send(j.path, folder, j.rename, j.make)
+                if j.convert { j.step = 1; started = begin_convert(j, folder); j.begun = started }
+                else { started = Device.send(j.path, folder, j.rename, j.make) }
+            }
+            .Convert => if at is .Some(i) && s.phase is .Ready { library: e } {
+                // From the start, also when it is tried again: its size was that of the AZW3 by then.
+                j.step = 0
+                j.size = e.books[i].size
+                started = begin_convert(j, j.folder)
+                j.begun = started
             }
             .Delete => started = Device.delete(j.path, j.size, j.title, j.author)
             .Save => {
@@ -376,10 +400,44 @@ fn turn_of_repair(mut j: Job) -> Turn needs { Device } {
     }
 }
 
+/// A conversion: the EPUB comes to the Mac when it is on the Kindle, an AZW3 is made from it, and that
+/// is sent and checked like any book. The EPUB stays.
+fn turn_of_convert(mut j: Job, folder: str) -> Turn needs { Device } {
+    if !j.begun { j.begun = begin_convert(j, folder); return .Busy { state: .Checking } }
+    if j.step == 0 {
+        return match Device.working() {
+            .Done { .. } => { j.step = 1; j.begun = false; .Busy { state: .Checking } }
+            .Failed { why } => .Ended { state: .Failed { why, again: true }, changed: false }
+            .Copying { got } => .Busy { state: .Copying { sent: got } }
+            _ => .Busy { state: .Checking }
+        }
+    }
+    if j.step == 1 {
+        return match Device.converting() {
+            .Busy => .Busy { state: .Checking }
+            .Done => {
+                let at = Device.repair_place(j.rename)
+                if Device.repair_ready(at) { j.step = 2; j.begun = false; j.size = Device.file_size(at); .Busy { state: .Checking } }
+                else { end_convert(j); .Ended { state: .Failed { why: "Couldn’t convert it.", again: false }, changed: false } }
+            }
+            .Failed { why } => { end_convert(j); .Ended { state: .Failed { why, again: false }, changed: false } }
+        }
+    }
+    match move turn_of_sending(j) {
+        .Busy { state } => .Busy { state }
+        .Ended { state, changed } => {
+            // One that stopped part way is made again, always the same, when it is tried again.
+            end_convert(j)
+            .Ended { state, changed }
+        }
+    }
+}
+
 fn poll_job(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Device } {
     let changed = false
     let deleted = false
     let moved = ""
+    let dest = on_kindle_at(s.dest)
     for j in mut s.jobs {
         if !(j.state is .Copying { .. } | .Checking) { continue }
         let kind = j.kind
@@ -405,7 +463,9 @@ fn poll_job(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Device } {
                 .Stays { why } => { j.note = own(why); .Ended { state: .Skipped { why }, changed: false } }
                 .Failed { why, again } => .Ended { state: .Failed { why, again }, changed: false }
             }
+            .Send if j.convert => turn_of_convert(mut j, if j.folder.is_empty() { own(dest) } else { own(j.folder) })
             .Send => turn_of_sending(j)
+            .Convert => { let to = own(j.folder); turn_of_convert(mut j, to) }
             .Repair => {
                 let was = j.step
                 let now = turn_of_repair(mut j)
@@ -423,6 +483,8 @@ fn poll_job(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Device } {
             s.misses = 0
             deleted = kind is .Delete | .Repair
             if !j.bin.is_empty() { let _ = Device.bin(j.bin); deleted = true }
+            // Until it is looked into, a new book would only have its file name and no cover.
+            if kind is .Convert { Device.made_from(j.path, "${j.folder}/${j.rename}") }
         }
         if j.state is .Failed { again, .. } && !(kind is .Send) {
             // What was found out about reading may be about another connection.
@@ -602,10 +664,27 @@ fn repair_jobs(l: Library, books: Vec<u64>) -> Vec<Job> {
     out
 }
 
+/// The marked books that can be converted, or the selected one.
+pub fn to_convert(s: State, l: Library) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.marking { for x in s.marked { if find_book(l, x) is .Some(i) && convertible(l, i) { out.push(i) } } }
+    else if s.picked() is .Some(i) && convertible(l, i) { out.push(i) }
+    out
+}
+
+fn convert_jobs(l: Library, books: Vec<u64>) -> Vec<Job> {
+    let out: Vec<Job> = []
+    for i in books {
+        let b = l.books[i]
+        out.push(Job { kind: .Convert, path: own(b.path), name: own(b.name), title: own(b.title), author: own(b.author), size: b.size, folder: parent_of(b.path), rename: as_azw3(b.name), convert: true })
+    }
+    out
+}
+
 /// Sending waits for anything else to end, so the panel is about one thing at a time.
 fn can_send(mut s: State) -> bool {
     if s.sending && !(s.run() is .Send) {
-        let what = match s.run() { .Clean => "the clean-up is done", .Move => "the books are moved", .Delete => "the books are deleted", .Save => "the books are saved", _ => "the books are repaired" }
+        let what = match s.run() { .Clean => "the clean-up is done", .Move => "the books are moved", .Delete => "the books are deleted", .Save => "the books are saved", .Convert => "the books are converted", _ => "the books are repaired" }
         s.notice = .Some(Notice { text: "Wait until $what, then send these.", bad: true })
         return false
     }
@@ -617,10 +696,13 @@ fn add_jobs(mut s: State, move files: Vec<str>, mut cmds: ui.Cmds<Msg>) needs { 
     for path in move files {
         let name = file_name(path)
         let size = Device.file_size(path)
-        let known = if s.phase is .Ready { library } { library.has_file(name, size) } else { false }
+        // The Kindle wouldn't show an EPUB, so it gets an AZW3 made from it, even when the EPUB is there already.
+        let convert = lower(name).ends_with(".epub") && name.len() > 5
+        let known = if s.phase is .Ready { library } { !convert && library.has_file(name, size) } else { false }
         let title = Book.new(Found { path: "documents/$name", size }, .None, Inside {}).title
         let state: JobState = if known { .Skipped { why: "Already on your Kindle" } } else { .Waiting }
-        s.jobs.push(Job { path, name, title, size, state })
+        let rename = if convert { as_azw3(name) } else { "" }
+        s.jobs.push(Job { path, name, title, size, state, rename, convert })
     }
     go(mut s, mut cmds)
 }
@@ -907,6 +989,10 @@ fn act_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .RepairAll => if s.usable() && idle(s) && !asking(s) && s.sure() && s.phase is .Ready { library } {
             let jobs = repair_jobs(library, repairable(library))
+            if !jobs.is_empty() { run_jobs(mut s, move jobs, mut cmds) }
+        }
+        .Convert => if s.usable() && idle(s) && !asking(s) && s.phase is .Ready { library } {
+            let jobs = convert_jobs(library, to_convert(s, library))
             if !jobs.is_empty() { run_jobs(mut s, move jobs, mut cmds) }
         }
         .Choose { path } => if !s.sending && !asking(s) && s.phase is .Ready { library } && group_with(library, path) is .Some(g) {

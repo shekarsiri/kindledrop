@@ -1,0 +1,72 @@
+/// Tries the converter without a window or a Kindle: `books FROM TO ...` converts files, `apart FROM TO [MILLIS]`
+/// does it in a second program as the window does (after MILLIS, if given), and `damage BOOK SEED ROUNDS` damages one book in
+/// many ways, none of which may stop the program.
+namespace kindledrop_blood.convert_try
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+/// The next of a row of numbers that is always the same for one seed.
+fn next(mut seed: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    seed >> 11
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    if kindledrop_blood.convert.asked() is .Some(code) { return code }
+    let args = std.os.args()
+    let bad: u8 = 0
+    if args.len() >= 3 && args[0] == "books" {
+        let i: u64 = 1
+        while i + 1 < args.len() {
+            let result = try kindledrop_blood.convert.convert_file(args[i], args[i + 1])
+            say("${args[i + 1]}: ${match result { .Ok(_) => "ok", .Err(e) => e.text() }}")?
+            if result.is_err() { bad = 1 }
+            i += 2
+        }
+        return bad
+    }
+    if args.len() >= 3 && args[0] == "apart" {
+        provide { std.os.Libc, kindledrop_blood.Kindle, kindledrop_blood.Device.Live } {
+            // Time to take this program away, which must be noticed.
+            if args.len() == 4 { std.sys.Clock.sleep(std.time.millis((std.num.parse_u64(args[3]) ?? 0).to_i64())) }
+            if !kindledrop_blood.Device.convert(args[1], args[2]) { say("busy")?; return 1 }
+            let second = kindledrop_blood.Device.convert(args[1], args[2])
+            let turns: u64 = 0
+            while turns < 4000 {
+                match kindledrop_blood.Device.converting() {
+                    .Busy => {}
+                    .Done => { say(if second { "two at once" } else { "ok" })?; return if second { 1 } else { 0 } }
+                    .Failed { why } => { say(why)?; return 1 }
+                }
+                turns += 1
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            say("never ended")?
+            return 1
+        }
+    }
+    if args.len() == 4 && args[0] == "damage" {
+        let book = std.sys.Fs.read(args[1])?
+        let first = std.num.parse_u64(args[2]) ?? 1
+        let rounds = std.num.parse_u64(args[3]) ?? 100
+        let worked: u64 = 0
+        for r in 0..rounds {
+            let seed = (first * 1000003 + r + 1) * 2654435761
+            let b = book.clone()
+            for _k in 0..1 + r % 40 {
+                let at = next(mut seed) % b.len()
+                let from = next(mut seed) % b.len()
+                for j in 0..1 + next(mut seed) % 8 { if at + j < b.len() && from + j < b.len() { b[at + j] = if next(mut seed) % 2 == 0 { book[from + j] } else { (next(mut seed) & 255).to_u8() } } }
+            }
+            if r % 9 == 0 { b.truncate(next(mut seed) % b.len()) }
+            // Kept, so that one that stops the program can be looked at.
+            if (try kindledrop_blood.convert.convert(b)) is .Ok(_) { worked += 1 }
+        }
+        say("$rounds damaged books tried, $worked converted anyway")?
+        return 0
+    }
+    say("usage: convert_try books FROM TO ... | damage BOOK SEED ROUNDS")?
+    2
+}

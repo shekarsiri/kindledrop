@@ -1,0 +1,92 @@
+/// Tests of the converter's parts. tests/run.sh also converts whole books and reads them back.
+namespace kindledrop_blood.convert
+
+/// A page as short text: "<p>One</p>", without what isn't an element or text.
+fn shown(d: kindledrop_blood.page.Doc, n: u64) -> str {
+    let node = d.nodes[n]
+    if node.kind == .Text || node.kind == .Cdata { return node.text.clone() }
+    if node.kind != .Element { return "" }
+    let out = "<${node.name}"
+    for a in node.attrs { out.push(if a.prefix.is_empty() { " ${a.name}=${a.value}" } else { " ${a.prefix}:${a.name}=${a.value}" }) }
+    out.push(">")
+    let c = node.first
+    while c != kindledrop_blood.page.NONE { out.push(shown(d, c)); c = d.nodes[c].next }
+    out.push("</${node.name}>")
+    out
+}
+
+fn page_of(b: [u8]) -> str { match move try kindledrop_blood.page.read(b) { .Ok(d) => shown(d, 0), .Err(_) => "broken" } }
+fn body_of(b: [u8]) -> str {
+    let s = page_of(b)
+    let at = s.find("<body") ?? 0
+    let end = s.find("</html>") ?? s.len()
+    s[at..end].clone()
+}
+
+test "a page that is good XML is read as it is" {
+    assert page_of(b"<?xml version=\"1.0\"?><!DOCTYPE html [<!ENTITY a \"<b>\">]><html xmlns=\"x\" xmlns:e=\"y\"><body e:type='t'><p>A&amp;B &#8212; &hellip;<!-- no --><br/><![CDATA[<i>]]></p></body></html>") == "<html><body e:type=t><p>A&B — …<br></br><i></p></body></html>"
+    // The name of an element loses a prefix that is known, and keeps one that isn't.
+    assert page_of(b"<o:a xmlns:o='u'><o:b></o:b><z:c></z:c></o:a>") == "<a><b></b><z:c></z:c></a>"
+    assert page_of(b"<a t=\"one\ntwo\" t='again'>x\r\ny\rz</a>") == "<a t=one two>x\ny\nz</a>"
+}
+
+test "a page that breaks the rules keeps all its text" {
+    assert body_of(b"<html><body><h1>Not XML</h1><p>One<p>Two &nbsp; & three<br><img src=img/c.png><b>bold</body>") == "<body><h1>Not XML</h1><p>One</p><p>Two \u{a0} & three<br></br><img src=img/c.png></img><b>bold</b></p></body>"
+    assert body_of(b"<ul><li>a<li>b<ul><li>c</ul><li>d</ul>") == "<body><ul><li>a</li><li>b<ul><li>c</li></ul></li><li>d</li></ul></body>"
+    assert body_of(b"<table><tr><td>1<td>2</i><tr><td>3</table>after") == "<body><table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>after</body>"
+    assert body_of(b"<p>1 < 2 and </nothing>3 <!-- open <b>x</b>") == "<body><p>1 < 2 and 3 x</p></body>"
+    assert body_of(b"<title>T & U</title><p title=\"no end>x") != "broken"
+    assert page_of(b"<title>a<b</title>words") == "<html><head><title>a<b</title></head><body>words</body></html>"
+}
+
+test "old and odd encodings" {
+    assert body_of(b"<p>caf\xe9 \x93hi\x94</p") == "<body><p>café “hi”</p></body>"
+    assert page_of(b"<?xml version='1.0' encoding='iso-8859-1'?><p>\xe9</p>") == "<p>é</p>"
+    assert page_of(b"\xef\xbb\xbf<p>\xc3\xa9</p>") == "<p>é</p>"
+    assert page_of(b"\xff\xfe<\0p\0>\0\xe9\0=\xd8\0\xde<\0/\0p\0>\0") == "<p>é😀</p>"
+    // Better none than one full of wrong letters.
+    assert page_of(b"<?xml version='1.0' encoding='shift_jis'?><p>\x82\xa0</p>") == "broken"
+    assert body_of(b"") == "<body></body>"
+}
+
+test "a page nested absurdly deep is refused" {
+    let deep = ""
+    for _i in 0..5000 { deep.push("<div>") }
+    assert page_of(std.bytes.of_str(deep)) == "broken"
+}
+
+test "paths in a book" {
+    assert kindledrop_blood.epub.resolve("OEBPS/text/a.xhtml", "../img/a%20b.png#x") == "OEBPS/img/a b.png"
+    assert kindledrop_blood.epub.resolve("a.opf", "./b.html") == "b.html" && kindledrop_blood.epub.resolve("x/a", "/b") == "b"
+    assert kindledrop_blood.epub.resolve("a", "../../b") == "b" && kindledrop_blood.epub.resolve("x/a", "") == "x/" && kindledrop_blood.epub.resolve("", "%4") == "%4"
+    assert kindledrop_blood.epub.place_in("a#b") == "#b" && kindledrop_blood.epub.place_in("a") == ""
+    assert kindledrop_blood.epub.tidy("  A \n\t B  ", 100) == "A B" && kindledrop_blood.epub.tidy("éééééé", 12) == "ééé"
+}
+
+test "text and numbers as the Kindle wants them" {
+    let o: Vec<u8> = []
+    put_text(mut o, "a \u{96} b & <c> \"d\"", false)
+    assert std.text.from_utf8_lossy(o) == "a – b &amp; &lt;c&gt; \"d\""
+    assert kindledrop_blood.azw3.base32(33, 4) == "0011" && kindledrop_blood.azw3.base32(31, 2) == "0V"
+}
+
+test "a photo is turned as its camera noted" {
+    // Two pixels side by side; 6 means it must be turned to the right.
+    let p = image.Image { w: 2, h: 1, pixels: [1, 1, 1, 255, 2, 2, 2, 255] }
+    let q = turn(p, 6)
+    assert q.w == 1 && q.h == 2 && q.pixels[0] == 1 && q.pixels[4] == 2
+    let r = turn(p, 8)
+    assert r.w == 1 && r.pixels[0] == 2 && turn(p, 3).pixels[0] == 2
+    let b = b"\xff\xd8\xff\xe1\x00\x1cExif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\xff\xda".to_vec()
+    assert turned(b) == 6
+    // Cut short anywhere, it is never read past its end.
+    for n in 2..b.len() { let v = turned(b[0..n]); assert v == 1 || v == 6 }
+}
+
+test "how the other program ended says what went wrong" {
+    assert problem_of(.Code { code: 0 }) is .None
+    assert problem_of(.Code { code: 11 }) is .Some(.Protected) && problem_of(.Code { code: 14 }) is .Some(.NotSaved)
+    // Stopped by a book it couldn't cope with.
+    assert problem_of(.Code { code: 101 }) is .Some(.Damaged) && problem_of(.Signal { number: 9 }) is .Some(.Damaged)
+    assert problem_of(.Unknown) is .Some(.NotStarted)
+}

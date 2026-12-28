@@ -73,7 +73,7 @@ fn twins_of(b: Book) -> Vec<str> {
     out
 }
 
-/// Another format counts too: with the same bytes, "Dune.epub" opens on the Kindle and "Dune.epub.txt" doesn't.
+/// Another format counts too: the Kindle treats "Dune.epub" and "Dune.epub.txt" differently, even with the same bytes.
 fn differ(a: Book, b: Book) -> bool { a.size != b.size || a.format != b.format || (a.print > 1 && b.print > 1 && a.print != b.print) }
 
 /// For each book, the first book that is the same file.
@@ -135,6 +135,21 @@ fn untidy(b: Book) -> u64 {
     score
 }
 
+/// The Kindle doesn't show EPUB books that come by USB; they need to be AZW3.
+pub fn is_epub(b: Book) -> bool { b.format == "EPUB" }
+
+/// "Dune.azw3" for "Dune.epub".
+pub fn as_azw3(name: str) -> str { "${name[0..name.len() - 5]}.azw3" }
+
+/// Whether a book on the Kindle can be made readable by converting it: an EPUB in documents that has no AZW3 beside it.
+pub fn convertible(l: Library, i: u64) -> bool {
+    let b = l.books[i]
+    if !is_epub(b) || b.outside || b.pending || b.name.len() < 6 { return false }
+    let want = lower(as_azw3(b.path))
+    for o in l.books { if o.format == "AZW3" && lower(o.path) == want { return false } }
+    true
+}
+
 /// The name a mislabelled book should have: "Dune.epub" for "Dune.epub.txt".
 pub fn right_name(b: Book) -> str { if is_mislabelled(b) { own(b.name[0..b.name.len() - 4]) } else { own(b.name) } }
 
@@ -158,11 +173,12 @@ pub fn is_mislabelled(b: Book) -> bool {
 }
 
 /// Whether to keep `a` rather than `b`: not a mislabelled one, then what was read or written on, then what the Kindle shows,
-/// then the tidier name.
+/// which no EPUB from USB is, then the tidier name.
 pub fn better(a: Book, b: Book) -> bool {
     if is_mislabelled(a) != is_mislabelled(b) { return is_mislabelled(b) }
     if a.read != b.read { return a.read > b.read }
     if a.outside != b.outside { return b.outside }
+    if is_epub(a) != is_epub(b) { return is_epub(b) }
     untidy(a) < untidy(b)
 }
 

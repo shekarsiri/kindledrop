@@ -62,6 +62,7 @@ pub extern service Kindle {
     fn trace_level(path: [u8]) -> u32 = "kt_level"
     fn look_start() -> u32 = "kc_start"
     fn look_running() -> u32 = "kc_running"
+    fn look_like(from: u64, to: u64) -> u32 = "kc_like"
     fn look_left() -> u32 = "kc_left"
     fn look_changes() -> u32 = "kc_changes"
     fn look_first(key: u64) = "kc_first"
@@ -96,6 +97,9 @@ pub enum Moving { Busy { got: u64 }, Done, Stays { why: str }, Failed { why: str
 /// Removing extra copies. `got` counts reading the copy that stays and comparing the others.
 /// `differ` and `read` count the ones that stay. `removed` can be more than 0 when it failed.
 pub enum Cleaning { Busy { got: u64 }, Done { removed: u64, differ: u64, read: u64 }, Failed { why: str, again: bool, removed: u64 } }
+
+/// Making an AZW3 from an EPUB on this Mac.
+pub enum Converting { Busy, Done, Failed { why: str } }
 
 /// Finding out which books were read on the Kindle. `Aside` when something else needed it.
 pub enum Tracing { Busy, Done, Aside, Stopped }
@@ -318,6 +322,8 @@ pub service Device {
     /// Starts fetching covers and titles; 0 when there are none to fetch.
     fn look() -> u32
     fn looking() -> bool
+    /// Gives the book at `to`, made from the one at `from`, the cover and titles already known for that.
+    fn made_from(from: str, to: str)
     fn left() -> u32
     fn changes() -> u32
     fn has_cover(key: u64) -> bool
@@ -335,9 +341,17 @@ pub service Device {
     fn repair_place(name: str) -> str
     fn repair_ready(path: str) -> bool
     fn repair_done(name: str)
+    /// Makes the AZW3 `to` from the EPUB `from`, both on this Mac. It doesn’t need the Kindle. False only
+    /// while another is being made; anything else that goes wrong is told by `converting`.
+    fn convert(from: str, to: str) -> bool
+    fn converting() -> Converting
 }
 
-pub layer Device.Live: Device needs { Kindle } {
+pub layer Device.Live: Device needs { Kindle, std.sys.Process, std.os.Libc } {
+    /// The program that is converting a book, if any.
+    let converter: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoChild>>> = std.sync.Shared.new_mutex<Option<std.sys.IoChild>>(Option<std.sys.IoChild>.None)
+    defer kindledrop_blood.convert.let_go(move converter)
+
     fn plugged() -> bool { Kindle.plugged() == 1 }
     fn load() -> bool { Kindle.load() == 1 }
     fn start() -> bool { Kindle.start() == 1 }
@@ -402,6 +416,15 @@ pub layer Device.Live: Device needs { Kindle } {
     }
     fn look() -> u32 { Kindle.look_start() }
     fn looking() -> bool { Kindle.look_running() == 1 }
+    fn made_from(from: str, to: str) {
+        let a: u64 = 0
+        let b: u64 = 0
+        for i in 0..Kindle.count() {
+            let path = text(TEXT_PATH, i)
+            if path == from { a = Kindle.key(i) } else if path == to { b = Kindle.key(i) }
+        }
+        if a > 0 && b > 0 { let _ = Kindle.look_like(a, b) }
+    }
     fn left() -> u32 { Kindle.look_left() }
     fn changes() -> u32 { Kindle.look_changes() }
     fn has_cover(key: u64) -> bool { Kindle.inside_number(key, 0) == 1 }
@@ -427,5 +450,24 @@ pub layer Device.Live: Device needs { Kindle } {
         text_of(buf, n)
     }
     fn repair_ready(path: str) -> bool { Kindle.repair_ready(std.bytes.of_str(path).view_of()) == 1 }
+    fn convert(from: str, to: str) -> bool {
+        let ok = false
+        std.sync.Shared.with_mutex<Option<std.sys.IoChild>, ()>(converter, |mut kept: Option<std.sys.IoChild>| {
+            if kindledrop_blood.convert.ended(mut kept) is .Some(_) {
+                // When it can't start there is none, and `converting` says so.
+                kindledrop_blood.convert.stop(std.mem.replace(mut kept, kindledrop_blood.convert.start(from, to)))
+                ok = true
+            }
+        })
+        ok
+    }
+    fn converting() -> Converting {
+        let end: Option<std.sys.Exit> = .None
+        std.sync.Shared.with_mutex<Option<std.sys.IoChild>, ()>(converter, |mut kept: Option<std.sys.IoChild>| { end = kindledrop_blood.convert.ended(mut kept) })
+        match end {
+            .None => .Busy
+            .Some(e) => match kindledrop_blood.convert.problem_of(e) { .None => .Done, .Some(p) => .Failed { why: p.text() } }
+        }
+    }
     fn repair_done(name: str) { let _ = Kindle.repair_done(std.bytes.of_str(name).view_of()) }
 }

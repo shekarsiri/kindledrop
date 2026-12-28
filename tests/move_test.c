@@ -58,6 +58,12 @@ int main(void) {
     snprintf(at, sizeof at, "%s/covers/%016llx.jpg", dir, (unsigned long long)now);
     t[kc_text(now, 0, (uint8_t *)t, sizeof t - 1)] = 0;
     CHECK(now != was && !strcmp(t, "The Tale") && kc_number(now, 0) == 1 && kc_number(now, 1) == 7 && kc_number(now, 2) == 9 && access(at, F_OK) == 0);
+    /* A book made from another gets a copy of its cover and titles; the first keeps its own. */
+    uint32_t kc_like(uint64_t, uint64_t);
+    CHECK(kc_like(now, 77) == 1 && kc_number(77, 0) == 1 && kc_number(77, 2) == 0 && kc_number(now, 0) == 1 && access(at, F_OK) == 0);
+    memset(t, 0, sizeof t);
+    kc_text(77, 0, (uint8_t *)t, sizeof t - 1);
+    CHECK(!strcmp(t, "The Tale") && kc_like(now, 77) == 0 && kc_like(12345, 78) == 0 && kc_text(78, 0, NULL, 0) == 0);
     kc_carry(12345, 6, "a", "b", "c", 1);
     CHECK(kc_text(6, 0, NULL, 0) == 0);
     CHECK(move("Top.pdf", 3, "documents/kids") == MOVED && folders_made == 1 && !strcmp(held(folder("Kids"), "Top.pdf"), "top"));

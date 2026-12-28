@@ -1,0 +1,553 @@
+/// Makes an AZW3 from an EPUB, since a Kindle doesn't show EPUB books that come by USB. Each page is
+/// divided into the pieces an AZW3 wants, its pictures and styles get numbers, and its links are filled
+/// in once it is known where everything is. Left out: fonts, scripts and SVG drawings.
+namespace kindledrop_blood.convert
+
+const FRAGMENT: u64 = 8192
+const MAX_BOOK: u64 = 209_715_200
+const BIG_PICTURE: u64 = 4_194_304
+const PICTURE_SIDE: u32 = 2400
+const MAX_PIXELS: u64 = 100_000_000
+/// A picture that can't be used still needs a record: one clear pixel.
+const NO_PICTURE: [u8; 43] = [71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0, 255, 255, 255, 0, 0, 0, 33, 249, 4, 1, 0, 0, 0, 0, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68, 1, 0, 59]
+
+@derive(Copy, Eq, Show) pub enum Problem { Damaged, Protected, TooLarge, NotOpened, NotSaved, NotStarted }
+
+pub fn Problem.text(p: Problem) -> str {
+    match p {
+        .Damaged => "Couldn’t convert it: this EPUB is damaged or unusual."
+        .Protected => "It has copy protection, so it can’t be converted."
+        .TooLarge => "It is too large to convert."
+        .NotOpened => "Could not open this file on your Mac."
+        .NotSaved => "Couldn’t save the converted book on this Mac."
+        // As when the app was moved or replaced while it was open.
+        .NotStarted => "Couldn’t start converting it. Quit KindleDrop, open it again and try once more."
+    }
+}
+
+@derive(Copy) struct Spot { fragment: u64, off: u64 }
+/// Where in the text "kindle:pos:…" is, to be filled in with where `to`, "path#id", ends up.
+struct Link { at: u64, to: str }
+struct Picture { data: Vec<u8>, kind: str }
+
+struct Making {
+    zip: kindledrop_blood.epub.Zip, info: kindledrop_blood.epub.Info
+    text: Vec<u8> = [], skeletons: Vec<kindledrop_blood.azw3.Skeleton> = [], fragments: Vec<kindledrop_blood.azw3.Fragment> = []
+    pictures: Vec<Picture> = [], picture_numbers: Map<str, u64>, styles: Vec<Vec<u8>> = []
+    /// Where each page starts, and each "page number#id" that a link can point to.
+    starts: Vec<Spot> = [], marks: Map<str, Spot>, links: Vec<Link> = []
+    /// The page being made: its skeleton, the fragments of it so far, and where the current one starts.
+    page: u64 = 0, skeleton: Vec<u8> = [], inside: Vec<u8> = [], fragment_at: u64 = 0, page_links: Vec<Link> = []
+    /// The element the current fragment goes in, and how many elements have a number.
+    parent: str = "", aids: u64 = 0
+}
+
+fn put(mut o: Vec<u8>, s: view str) { o.push_bytes(s) }
+
+// ---- Pictures ----
+
+/// How a JPEG says it must be turned, 1 to 8.
+fn turned(b: [u8]) -> u64 {
+    let i: u64 = 2
+    while i + 4 <= b.len() && b[i] == 0xFF && b[i + 1] != 0xDA {
+        let len = b[i + 2].to_u64() << 8 | b[i + 3].to_u64()
+        if b[i + 1] == 0xE1 && len >= 16 && i + 2 + len <= b.len() && b[i + 4..i + 10] == b"Exif\0\0" { return turned_in(b[i + 10..i + 2 + len]) }
+        i += 2 + len
+    }
+    1
+}
+
+/// Two bytes of what a camera noted; 0 past its end.
+fn noted(t: [u8], at: u64) -> u64 {
+    if at + 2 > t.len() { 0 } else if t[0] == 'M' { t[at].to_u64() << 8 | t[at + 1].to_u64() } else { t[at + 1].to_u64() << 8 | t[at].to_u64() }
+}
+
+fn turned_in(t: [u8]) -> u64 {
+    if t.len() < 8 { return 1 }
+    let first = if t[0] == 'M' { noted(t, 4) << 16 | noted(t, 6) } else { noted(t, 6) << 16 | noted(t, 4) }
+    for k in 0..noted(t, first) {
+        let at = first + 2 + k * 12
+        if noted(t, at) == 0x0112 { let v = noted(t, at + 8); return if v >= 1 && v <= 8 { v } else { 1 } }
+    }
+    1
+}
+
+fn turn(p: image.Image, how: u64) -> image.Image {
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let (nw, nh) = if how >= 5 { (h, w) } else { (w, h) }
+    let out: Vec<u8> = Vec.filled<u8>(nw * nh * 4, 255)
+    for y in 0..h { for x in 0..w {
+        let (tx, ty) = match how {
+            2 => (w - 1 - x, y), 3 => (w - 1 - x, h - 1 - y), 4 => (x, h - 1 - y), 5 => (y, x)
+            6 => (h - 1 - y, x), 7 => (h - 1 - y, w - 1 - x), 8 => (y, w - 1 - x), _ => (x, y)
+        }
+        for c in 0u64..4 { out[(ty * nw + tx) * 4 + c] = p.pixels[(y * w + x) * 4 + c] }
+    } }
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: out }
+}
+
+/// Any picture as a JPEG on white, not larger than the Kindle can use.
+fn as_jpeg(b: [u8]) -> Vec<u8> fails { image.Error } {
+    let p = image.decode(b, image.Caps { max_pixels: MAX_PIXELS })?
+    if p.w == 0 || p.h == 0 { fail image.Error.Malformed }
+    let long = std.num.max(p.w, p.h)
+    if long > PICTURE_SIDE {
+        let w = std.num.max(p.w.to_u64() * PICTURE_SIDE.to_u64() / long.to_u64(), 1).to_u32()
+        let h = std.num.max(p.h.to_u64() * PICTURE_SIDE.to_u64() / long.to_u64(), 1).to_u32()
+        p = image.resize_with_cap(p, w, h, MAX_PIXELS)?
+    }
+    let how = if b[0] == 0xFF { turned(b) } else { 1 }
+    if how > 1 { p = turn(p, how) }
+    image.jpeg_encode(image.flatten_rgba(p, 0xFFFFFF)?, 90)?
+}
+
+/// The cover for the Kindle's library, at most 500 pixels high as the Kindle's own are.
+fn small_cover(b: [u8]) -> Vec<u8> fails { image.Error } {
+    let p = image.decode(b, image.Caps { max_pixels: MAX_PIXELS })?
+    if p.w == 0 || p.h == 0 { fail image.Error.Malformed }
+    let high = std.num.min(p.h.to_u64(), 500)
+    let wide = std.num.min(std.num.max(p.w.to_u64() * high / p.h.to_u64(), 1), 1000)
+    image.jpeg_encode(image.flatten_rgba(image.resize_with_cap(p, wide.to_u32(), high.to_u32(), MAX_PIXELS)?, 0xFFFFFF)?, 85)?
+}
+
+/// The number of a picture, from 1, adding it the first time. A Kindle shows JPEG and GIF everywhere;
+/// anything else, or a huge one, becomes a JPEG.
+fn Making.picture(mut m: Making, path: str) -> u64 {
+    let key = std.text.ascii_lower_str(path)
+    if m.picture_numbers.lookup(key) is .Some(n) { return n }
+    let p = Picture { data: NO_PICTURE.to_vec(), kind: "image/gif" }
+    if m.zip.read(path, kindledrop_blood.epub.MAX_PICTURE) is .Some(b) && b.len() > 4 {
+        let jpeg = b[0] == 0xFF && b[1] == 0xD8
+        let gif = b[0..4] == b"GIF8"
+        if (jpeg || gif) && b.len() <= BIG_PICTURE { p = Picture { data: b.clone(), kind: if gif { "image/gif" } else { "image/jpeg" } } }
+        else if (try as_jpeg(b)) is .Ok(made) { p = Picture { data: made.clone(), kind: "image/jpeg" } }
+        else if jpeg || gif { p = Picture { data: b.clone(), kind: if gif { "image/gif" } else { "image/jpeg" } } }
+    }
+    m.pictures.push(p)
+    m.picture_numbers.insert(key, m.pictures.len())
+    m.pictures.len()
+}
+
+fn Making.embed(mut m: Making, path: str) -> str {
+    let n = m.picture(path)
+    "kindle:embed:${kindledrop_blood.azw3.base32(n, 4)}?mime=${m.pictures[n - 1].kind}"
+}
+
+// ---- Styles ----
+
+fn gap(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+fn starts(s: [u8], at: u64, lit: str) -> bool { at + lit.len() <= s.len() && std.bytes.eq_ignore_ascii_case(s, at, at + lit.len(), lit) }
+fn past(s: [u8], from: u64, b: u8) -> u64 { let at = std.bytes.find_byte(s, from, s.len(), b); if at < s.len() { at + 1 } else { at } }
+
+/// The name in url("…") or a string at `from`, and where it ends.
+fn css_name(s: [u8], from: u64) -> (str, u64) {
+    let i = from
+    while i < s.len() && gap(s[i]) { i += 1 }
+    if i < s.len() && (s[i] == '"' || s[i] == '\'') {
+        let end = std.bytes.find_byte(s, i + 1, s.len(), s[i])
+        return (std.text.from_utf8_lossy(s[i + 1..end]), std.num.min(end + 1, s.len()))
+    }
+    let end = std.bytes.find_byte2(s, i, s.len(), ')', ';')
+    let stop = end
+    while stop > i && gap(s[stop - 1]) { stop -= 1 }
+    (std.text.from_utf8_lossy(s[i..stop]), end)
+}
+
+/// Copies styles found in `path`: pictures get their numbers, imported files are put in place, and
+/// fonts, which are not in the AZW3, go.
+fn Making.style(mut m: Making, mut o: Vec<u8>, path: str, s: [u8], depth: u64) {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b == '/' && starts(s, i, "/*") { i = std.num.min(std.bytes.find(s, i + 2, s.len(), b"*/") + 2, s.len()); continue }
+        if b == '@' && starts(s, i, "@import") {
+            let at = i + 7
+            while at < s.len() && gap(s[at]) { at += 1 }
+            if starts(s, at, "url(") { at += 4 }
+            let (name, end) = css_name(s, at)
+            i = past(s, end, ';')
+            if depth < 5 && !name.contains("://") {
+                let full = kindledrop_blood.epub.resolve(path, name)
+                if m.zip.read(full, kindledrop_blood.epub.MAX_LIST) is .Some(more) { m.style(mut o, full, more, depth + 1) }
+            }
+            continue
+        }
+        if b == '@' && (starts(s, i, "@charset") || starts(s, i, "@namespace")) { i = past(s, i, ';'); continue }
+        if b == '@' && starts(s, i, "@font-face") { i = past(s, i, '}'); continue }
+        if (b == 'u' || b == 'U') && starts(s, i, "url(") {
+            let (name, end) = css_name(s, i + 4)
+            i = past(s, end, ')')
+            let full = kindledrop_blood.epub.resolve(path, name)
+            put(mut o, "url(")
+            if !name.contains(":") && m.zip.has(full) { put(mut o, m.embed(full)) }
+            put(mut o, ")")
+            continue
+        }
+        o.push(b)
+        i += 1
+    }
+}
+
+/// The number of a style sheet, from 1; 0 when nothing is in it. Equal ones, as when each page repeats
+/// its own, are kept once.
+fn Making.sheet(mut m: Making, path: str, s: [u8]) -> u64 {
+    let o: Vec<u8> = []
+    m.style(mut o, path, s, 0)
+    let empty = true
+    for b in o { if !gap(b) { empty = false; break } }
+    if empty { return 0 }
+    for i in 0..m.styles.len() { if m.styles[i] == o { return i + 1 } }
+    m.styles.push(o)
+    m.styles.len()
+}
+
+// ---- Pages ----
+
+/// Some old books write Windows punctuation, such as dashes, as characters 128 to 159, which show as nothing.
+fn put_text(mut o: Vec<u8>, text: view str, quoted: bool) {
+    let s: [u8] = text
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        let old = b == 0xC2 && i + 1 < s.len() && s[i + 1] < 0xA0
+        if !(old || b == '&' || b == '<' || b == '>' || (b == '"' && quoted)) { i += 1; continue }
+        o.push_bytes(s[from..i])
+        if old {
+            let c = std.text.windows_1252_char(s[i + 1])
+            if c >= 0xA0 { let _ = o.push_scalar(c) }
+            i += 1
+        } else { put(mut o, if b == '&' { "&amp;" } else if b == '<' { "&lt;" } else if b == '>' { "&gt;" } else { "&quot;" }) }
+        i += 1
+        from = i
+    }
+    o.push_bytes(s[from..])
+}
+
+/// Elements that get a number of their own, for the Kindle to remember places by.
+const NUMBERED: str = "a abbr address article aside b bdo blockquote body cite code dd del details dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hgroup i ins kbd li main mark nav ol p pre q samp section small span strong sub summary sup time u ul var"
+const LEFT_OUT: str = "script style iframe template audio video source track embed link meta title head"
+const NEVER_FULL: str = "br hr img col wbr area"
+const BOXES: str = "div section article main blockquote"
+
+fn Making.next_aid(mut m: Making) -> str { m.aids += 1; kindledrop_blood.azw3.base32(m.aids, 6) }
+
+fn Making.note(mut m: Making, id: str, off: u64) {
+    let key = "${m.page}#$id"
+    if !m.marks.contains(key) { m.marks.insert(key, Spot { fragment: m.fragments.len(), off }) }
+}
+
+/// "<p class=… aid=…", without its end, and its number. Notes where it is, for links to it. `at` is
+/// where it will be in the fragments of this page, if it goes there.
+fn Making.open_tag(mut m: Making, d: kindledrop_blood.page.Doc, n: u64, at: Option<u64>) -> (Vec<u8>, str) {
+    let o: Vec<u8> = []
+    let node = d.nodes[n]
+    let off = match at { .Some(x) => x - m.fragment_at, .None => 0 }
+    let is_a = d.is(n, "a")
+    let language = false
+    put(mut o, "<")
+    put(mut o, node.name)
+    for a in node.attrs {
+        let name = a.name
+        let own_language = name == "lang" && (a.prefix.is_empty() || a.prefix == "xml")
+        if (!a.prefix.is_empty() && !own_language) || name.contains(":") || starts(std.bytes.of_str(name), 0, "on") || name == "aid" || std.text.eq_ignore_ascii_case(name, "srcset") { continue }
+        if own_language { if language { continue }; language = true }
+        let s = a.value
+        if (name == "id" || (name == "name" && is_a)) && !s.is_empty() { m.note(s, off) }
+        if name == "href" && is_a {
+            let v: [u8] = s
+            if starts(v, 0, "http:") || starts(v, 0, "https:") || starts(v, 0, "mailto:") {
+                put(mut o, " href=\"")
+                put_text(mut o, s, true)
+                put(mut o, "\"")
+            } else if !s.contains(":") {
+                // Filled in once it is known where everything is.
+                let base = m.info.pages[m.page].clone()
+                let page = if s.starts_with("#") { base } else { kindledrop_blood.epub.resolve(base, s) }
+                put(mut o, " href=\"")
+                m.page_links.push(Link { at: (at ?? 0) + o.len(), to: "$page${kindledrop_blood.epub.place_in(s)}" })
+                put(mut o, "kindle:pos:fid:0000:off:0000000000\"")
+            }
+        } else if name == "src" && d.is(n, "img") {
+            put(mut o, " src=\"")
+            let full = kindledrop_blood.epub.resolve(m.info.pages[m.page], s)
+            put(mut o, m.embed(full))
+            put(mut o, "\"")
+        } else if name == "style" {
+            let css: Vec<u8> = []
+            let base = m.info.pages[m.page].clone()
+            m.style(mut css, base, std.bytes.of_str(s), 5)
+            put(mut o, " style=\"")
+            put_text(mut o, std.text.from_utf8_lossy(css), true)
+            put(mut o, "\"")
+        } else {
+            put(mut o, " $name=\"")
+            put_text(mut o, s, true)
+            put(mut o, "\"")
+        }
+    }
+    let aid = ""
+    if kindledrop_blood.page.one_of(node.name, NUMBERED) { aid = m.next_aid(); put(mut o, " aid=\"$aid\"") }
+    (o, aid)
+}
+
+/// Adds a node, with all in it, to the fragments of this page.
+fn Making.write_node(mut m: Making, d: kindledrop_blood.page.Doc, n: u64) {
+    let node = d.nodes[n]
+    if node.kind == .Text || node.kind == .Cdata { put_text(mut m.inside, node.text, false); return }
+    if node.kind != .Element || kindledrop_blood.page.one_of(node.name, LEFT_OUT) { return }
+    if d.is(n, "svg") {
+        // The picture an SVG only wraps, which is how many books show their cover.
+        let at = n
+        while at != kindledrop_blood.page.NONE && !d.is(at, "image") { at = d.after(at, n) }
+        if at == kindledrop_blood.page.NONE { return }
+        let href = d.attr(at, "href")
+        if href.is_empty() { return }
+        let full = kindledrop_blood.epub.resolve(m.info.pages[m.page], href)
+        put(mut m.inside, "<img alt=\"\" style=\"max-width:100%;max-height:100%\" src=\"")
+        let embed = m.embed(full)
+        put(mut m.inside, embed)
+        put(mut m.inside, "\"/>")
+        return
+    }
+    let (tag, _aid) = m.open_tag(d, n, .Some(m.inside.len()))
+    m.inside.push_bytes(tag)
+    if kindledrop_blood.page.one_of(node.name, NEVER_FULL) { put(mut m.inside, "/>"); return }
+    put(mut m.inside, ">")
+    let c = node.first
+    while c != kindledrop_blood.page.NONE { m.write_node(d, c); c = d.nodes[c].next }
+    put(mut m.inside, "</${node.name}>")
+}
+
+/// Whether a node is longer than two fragments, roughly.
+fn is_long(d: kindledrop_blood.page.Doc, root: u64) -> bool {
+    let size: u64 = 0
+    let n = root
+    while n != kindledrop_blood.page.NONE && size < FRAGMENT * 2 {
+        size += if d.nodes[n].kind == .Element { 40 } else { d.nodes[n].text.len() }
+        n = d.after(n, root)
+    }
+    size >= FRAGMENT * 2
+}
+
+fn Making.end_fragment(mut m: Making) {
+    if m.inside.len() == m.fragment_at { return }
+    m.fragments.push(kindledrop_blood.azw3.Fragment { page: m.page, insert: m.text.len() + m.skeleton.len() + m.fragment_at, start: m.fragment_at, len: m.inside.len() - m.fragment_at, aid: m.parent.clone() })
+    m.fragment_at = m.inside.len()
+}
+
+/// Divides what is in an element into fragments. A large box stays in the skeleton, and is divided too.
+fn Making.divide(mut m: Making, d: kindledrop_blood.page.Doc, parent: u64, aid: str) {
+    m.parent = aid.clone()
+    let n = d.nodes[parent].first
+    while n != kindledrop_blood.page.NONE {
+        let node = d.nodes[n]
+        if node.kind == .Element && kindledrop_blood.page.one_of(node.name, BOXES) && is_long(d, n) {
+            m.end_fragment()
+            let (tag, own) = m.open_tag(d, n, .None)
+            m.skeleton.push_bytes(tag)
+            put(mut m.skeleton, ">")
+            m.divide(d, n, own)
+            put(mut m.skeleton, "</${node.name}>")
+            m.parent = aid.clone()
+        } else {
+            if m.inside.len() - m.fragment_at >= FRAGMENT { m.end_fragment() }
+            if !(node.kind == .Text && m.inside.len() == m.fragment_at && kindledrop_blood.page.blank(std.bytes.of_str(node.text))) { m.write_node(d, n) }
+        }
+        n = node.next
+    }
+    m.end_fragment()
+}
+
+fn Making.put_sheet(mut m: Making, path: str, s: [u8]) {
+    let n = m.sheet(path, s)
+    if n > 0 { put(mut m.skeleton, "<link rel=\"stylesheet\" type=\"text/css\" href=\"kindle:flow:${kindledrop_blood.azw3.base32(n, 4)}?mime=text/css\"/>\n") }
+}
+
+fn Making.add_page(mut m: Making, path: str) fails { Problem } {
+    let .Some(b) = m.zip.read(path, kindledrop_blood.epub.MAX_TEXT) else { fail Problem.Damaged }
+    let .Ok(d) = try kindledrop_blood.page.read(b) else { fail Problem.Damaged }
+    m.skeleton.clear()
+    m.inside.clear()
+    m.page_links = []
+    m.fragment_at = 0
+    let first = m.fragments.len()
+    put(mut m.skeleton, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"")
+    if !m.info.language.is_empty() { put(mut m.skeleton, " lang=\""); put_text(mut m.skeleton, m.info.language, true); put(mut m.skeleton, "\"") }
+    put(mut m.skeleton, ">\n<head>\n<title>")
+    put_text(mut m.skeleton, m.info.title, false)
+    put(mut m.skeleton, "</title>\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"/>\n")
+    let body = kindledrop_blood.page.NONE
+    let n: u64 = 0
+    while n != kindledrop_blood.page.NONE && body == kindledrop_blood.page.NONE {
+        if d.is(n, "body") { body = n }
+        else if d.is(n, "style") { m.put_sheet(path, std.bytes.of_str(d.content(n))) }
+        else if d.is(n, "link") {
+            let rel = std.text.ascii_lower_str(d.attr(n, "rel"))
+            let href = d.attr(n, "href")
+            if rel.contains("stylesheet") && !rel.contains("alternate") && !href.is_empty() {
+                let full = kindledrop_blood.epub.resolve(path, href)
+                if m.zip.read(full, kindledrop_blood.epub.MAX_LIST) is .Some(css) { m.put_sheet(full, css) }
+            }
+        }
+        n = d.after(n, 0)
+    }
+    if body == kindledrop_blood.page.NONE { fail Problem.Damaged }
+    put(mut m.skeleton, "</head>\n")
+    m.starts.push(Spot { fragment: first, off: 0 })
+    let (tag, aid) = m.open_tag(d, body, .None)
+    m.skeleton.push_bytes(tag)
+    put(mut m.skeleton, ">")
+    m.divide(d, body, aid)
+    // Every page needs something to put in it.
+    if m.fragments.len() == first { put(mut m.inside, "<p></p>"); m.end_fragment() }
+    put(mut m.skeleton, "\n</body>\n</html>\n")
+    m.skeletons.push(kindledrop_blood.azw3.Skeleton { at: m.text.len(), len: m.skeleton.len(), fragments: m.fragments.len() - first })
+    m.text.push_bytes(m.skeleton)
+    let base = m.text.len()
+    for l in move std.mem.take(mut m.page_links) { m.links.push(Link { at: base + l.at, to: l.to.clone() }) }
+    m.text.push_bytes(m.inside)
+}
+
+// ---- Links and chapters ----
+
+/// Where "path#id" is. Without that id, the start of the page; nothing when there is no such page.
+fn Making.find_mark(m: Making, pages: Map<str, u64>, to: str) -> Option<Spot> {
+    let id = kindledrop_blood.epub.place_in(to)
+    let page = pages.lookup(std.text.ascii_lower_str(to[0..to.len() - id.len()].clone()))?
+    let at = m.marks.lookup("$page$id") ?? m.starts[page]
+    // Something at the very end can be after the last fragment.
+    .Some(if at.fragment < m.fragments.len() { at } else { Spot { fragment: m.fragments.len() - 1, off: 0 } })
+}
+
+/// Fills in the links, and finds where each chapter starts and ends. The Kindle wants all chapters of
+/// the first level first, then all of the second, and so on.
+fn Making.place(mut m: Making) -> Vec<kindledrop_blood.azw3.Chapter> {
+    let pages = Map.new<str, u64>()
+    for i in 0..m.info.pages.len() { let key = std.text.ascii_lower_str(m.info.pages[i]); if !pages.contains(key) { pages.insert(key, i) } }
+    // A link to something that isn't there goes to the start of the book.
+    for l in std.mem.take(mut m.links) {
+        if m.find_mark(pages, l.to) is .Some(s) {
+            let words = std.bytes.of_str("kindle:pos:fid:${kindledrop_blood.azw3.base32(s.fragment, 4)}:off:${kindledrop_blood.azw3.base32(s.off, 10)}")
+            for k in 0..words.len() { m.text[l.at + k] = words[k] }
+        }
+    }
+    let list = m.zip.chapters(m.info)
+    let spots: Vec<Spot> = []
+    for c in list { spots.push(m.find_mark(pages, c.to) ?? (if spots.is_empty() { Spot { fragment: 0, off: 0 } } else { spots[spots.len() - 1] })) }
+    let starts: Vec<u64> = []
+    for x in spots { starts.push(m.fragments[x.fragment].insert + x.off) }
+    let deepest: u64 = 0
+    for c in list { deepest = std.num.max(deepest, c.depth) }
+    let now: Vec<u64> = Vec.filled<u64>(list.len(), 0)
+    let out: Vec<kindledrop_blood.azw3.Chapter> = []
+    for depth in 0..=deepest { for i in 0..list.len() {
+        if list[i].depth != depth { continue }
+        let next = i + 1
+        while next < list.len() && list[next].depth > depth { next += 1 }
+        let at = starts[i]
+        let end = if next < list.len() { starts[next] } else { m.text.len() }
+        now[i] = out.len()
+        let parent: Option<u64> = .None
+        if list[i].parent is .Some(p) {
+            let up = now[p]
+            parent = .Some(up)
+            if out[up].first is .None { out[up].first = .Some(out.len()) }
+            out[up].last = out.len()
+        }
+        out.push(kindledrop_blood.azw3.Chapter { label: list[i].label.clone(), depth, parent, at, len: if end > at { end - at } else { 0 }, fragment: spots[i].fragment, off: spots[i].off })
+    } }
+    out
+}
+
+/// The AZW3 of an EPUB. The same book always gives the same bytes.
+pub fn convert(move epub: Vec<u8>) -> Vec<u8> fails { Problem } {
+    let .Ok(zip) = move try kindledrop_blood.epub.Zip.open(epub) else { fail Problem.Damaged }
+    if zip.is_protected() { fail Problem.Protected }
+    let .Ok(info) = move try zip.info() else { fail Problem.Damaged }
+    if info.title.is_empty() { info.title = "Untitled" }
+    let m = Making { zip, info, picture_numbers: Map.new<str, u64>(), marks: Map.new<str, Spot>() }
+    // The cover is always the first picture.
+    let cover = m.info.cover.clone()
+    if !cover.is_empty() { let _ = m.picture(cover) }
+    for i in 0..m.info.pages.len() {
+        m.page = i
+        let path = m.info.pages[i].clone()
+        m.add_page(path)?
+        if m.text.len() >= MAX_BOOK { fail Problem.TooLarge }
+    }
+    let chapters = m.place()
+    let pictures: Vec<Vec<u8>> = []
+    for p in move std.mem.take(mut m.pictures) { pictures.push(p.data.clone()) }
+    let small: Vec<u8> = []
+    if !cover.is_empty() && !pictures.is_empty() && (try small_cover(pictures[0])) is .Ok(s) { small = s.clone() }
+    let made = kindledrop_blood.azw3.Book {
+        small
+        title: m.info.title.clone(), publisher: m.info.publisher.clone(), date: m.info.date.clone(), language: m.info.language.clone(), source: m.info.source.clone(), authors: m.info.authors.clone(), cover: !cover.is_empty()
+        text: std.mem.take(mut m.text), skeletons: std.mem.take(mut m.skeletons), fragments: std.mem.take(mut m.fragments), chapters, pictures, styles: std.mem.take(mut m.styles)
+    }
+    match move try kindledrop_blood.azw3.write(made) { .Ok(b) => b, .Err(_) => fail Problem.TooLarge }
+}
+
+/// Makes the AZW3 `to` from the EPUB `from`.
+pub fn convert_file(from: str, to: str) needs { std.sys.Fs } fails { Problem } {
+    let .Ok(epub) = move try std.sys.Fs.read(from) else { fail Problem.NotOpened }
+    let made = convert(epub)?
+    if (try std.sys.Fs.write_atomic(to, made)) is .Err(_) { fail Problem.NotSaved }
+}
+
+// ---- In a process of its own ----
+//
+// A book is converted by a second copy of this program, started with "--convert FROM TO". A strange
+// book that stops it then only fails to convert, and the window stays open.
+
+const PROBLEMS: [Problem; 5] = [.Damaged, .Protected, .TooLarge, .NotOpened, .NotSaved]
+const FIRST_CODE: u64 = 10
+
+/// Every program that can start a conversion calls this first. When it was started to convert a book it
+/// does that, and returns how it must exit.
+pub fn asked() -> Option<u8> needs { std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() != 3 || args[0] != "--convert" { return .None }
+    let .Err(e) = try convert_file(args[1], args[2]) else { return .Some(0) }
+    for i in 0..PROBLEMS.len() { if PROBLEMS[i] == e { return .Some((FIRST_CODE + i).to_u8()) } }
+    .Some(1)
+}
+
+/// What went wrong, from how it ended; nothing when it worked.
+pub fn problem_of(end: std.sys.Exit) -> Option<Problem> {
+    if end is .Unknown { return .Some(.NotStarted) }
+    let code: u64 = match end { .Code { code } => code.to_u64(), _ => 1 }
+    if code == 0 { return .None }
+    for i in 0..PROBLEMS.len() { if FIRST_CODE + i == code { return .Some(PROBLEMS[i]) } }
+    .Some(.Damaged)
+}
+
+pub fn start(from: str, to: str) -> Option<std.sys.IoChild> needs { std.sys.Process, std.os.Libc } {
+    let cmd = std.sys.command(std.os.self_path() ?? "")
+    cmd.args = ["--convert", from.clone(), to.clone()]
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    match move try std.sys.spawn_io(cmd, how) { .Ok(child) => .Some(child), .Err(_) => .None }
+}
+
+/// Stops it if it still runs.
+pub fn stop(move child: Option<std.sys.IoChild>) needs { std.sys.Process } { match move child { .Some(c) => c.abort(), .None => {} } }
+
+/// How it ended, once it has; `Unknown` when there is none. Then it is no longer kept.
+pub fn ended(mut kept: Option<std.sys.IoChild>) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    match move std.mem.replace(mut kept, Option<std.sys.IoChild>.None) {
+        .Some(c) => {
+            let child = c
+            match child.try_wait() ?? .Some(.Unknown) {
+                .Some(e) => { child.abort(); .Some(e) }
+                .None => { stop(std.mem.replace(mut kept, Option.Some(child))); .None }
+            }
+        }
+        .None => .Some(.Unknown)
+    }
+}
+
+pub fn let_go(move kept: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoChild>>>) needs { std.sys.Process } {
+    std.sync.Shared.release_with(move kept) { move m => stop(std.sync.Mutex.into_inner(move m)) }
+}

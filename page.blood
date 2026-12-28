@@ -1,0 +1,437 @@
+/// Reads the web pages and lists in an EPUB as a tree. They should be XML, but many aren't quite, so a
+/// page that breaks the rules is read again the way a browser would, and nothing of its text is lost.
+namespace kindledrop_blood.page
+
+pub const NONE: u64 = 0xFFFF_FFFF
+/// Deeper than any real page. Writing a page goes one call deeper for each level.
+const MAX_DEPTH: u64 = 600
+
+@derive(Copy, Eq, Show) pub enum Kind { Element, Text, Cdata, Other }
+
+/// How to read: as strict XML, as XML with its mistakes skipped, or as a browser reads a page.
+@derive(Copy, Eq) pub enum Rules { Xml, Loose, Html }
+
+/// It can't be read: broken as XML, or nested absurdly deep.
+@derive(Copy, Eq, Show) pub struct Broken { at: u64 }
+
+pub struct Attr { prefix: str, name: str, value: str }
+/// `name` has no prefix when the page says what the prefix means. `text` is of text, comments and the like.
+pub struct Node { kind: Kind, name: str, text: str, attrs: Vec<Attr>, parent: u64 = NONE, first: u64 = NONE, last: u64 = NONE, next: u64 = NONE }
+pub struct Doc { nodes: Vec<Node> }
+
+// ---- Walking the tree. Node 0 is the outermost element. ----
+
+/// The next node under `root` in reading order, or NONE.
+pub fn Doc.after(d: Doc, n: u64, root: u64) -> u64 {
+    if d.nodes[n].first != NONE { return d.nodes[n].first }
+    let at = n
+    while at != root && d.nodes[at].next == NONE { at = d.nodes[at].parent }
+    if at == root { NONE } else { d.nodes[at].next }
+}
+
+pub fn Doc.is(d: Doc, n: u64, name: str) -> bool { d.nodes[n].kind == .Element && std.text.eq_ignore_ascii_case(d.nodes[n].name, name) }
+
+/// The value of an attribute, whatever its prefix; empty when it isn't there.
+pub fn Doc.attr(d: Doc, n: u64, name: str) -> str {
+    for a in d.nodes[n].attrs { if std.text.eq_ignore_ascii_case(a.name, name) { return a.value.clone() } }
+    ""
+}
+
+/// All text in a node.
+pub fn Doc.content(d: Doc, n: u64) -> str {
+    let out = ""
+    let at = n
+    while at != NONE {
+        if d.nodes[at].kind == .Text || d.nodes[at].kind == .Cdata { out.push(d.nodes[at].text) }
+        at = d.after(at, n)
+    }
+    out
+}
+
+fn Doc.add(mut d: Doc, parent: u64, kind: Kind, move name: str, move text: str, move attrs: Vec<Attr>) -> u64 {
+    let n = d.nodes.len()
+    d.nodes.push(Node { kind, name, text, attrs, parent })
+    if parent != NONE {
+        let before = d.nodes[parent].last
+        if before == NONE { d.nodes[parent].first = n } else { d.nodes[before].next = n }
+        d.nodes[parent].last = n
+    }
+    n
+}
+
+// ---- Characters ----
+
+fn space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+pub fn blank(s: [u8]) -> bool {
+    for b in s { if !space(b) { return false } }
+    true
+}
+
+/// Whether `s` has `lit` at `at`, in any case.
+fn starts(s: [u8], at: u64, lit: str) -> bool { at + lit.len() <= s.len() && std.bytes.eq_ignore_ascii_case(s, at, at + lit.len(), lit) }
+
+fn find(s: [u8], from: u64, lit: str) -> u64 { if from >= s.len() { s.len() } else { std.bytes.find(s, from, s.len(), std.bytes.of_str(lit).view_of()) } }
+
+fn wide(b: [u8], big: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let c = if big { b[i].to_u32() << 8 | b[i + 1].to_u32() } else { b[i + 1].to_u32() << 8 | b[i].to_u32() }
+        i += 2
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < b.len() {
+            let low = if big { b[i].to_u32() << 8 | b[i + 1].to_u32() } else { b[i + 1].to_u32() << 8 | b[i].to_u32() }
+            if low >= 0xDC00 && low < 0xE000 { c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00); i += 2 }
+        }
+        let _ = out.push_scalar(if c >= 0xD800 && c < 0xE000 { 0xFFFD } else { c })
+    }
+    out
+}
+
+/// The encoding named at the start, in small letters.
+fn declared(b: [u8]) -> str {
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(b[0..std.num.min(b.len(), 200)]))
+    let at = head.find("encoding=") ?? head.len()
+    if at + 10 >= head.len() { return "" }
+    let from = at + 10
+    let s: [u8] = head
+    let end = from
+    while end < s.len() && s[end] != '"' && s[end] != '\'' { end += 1 }
+    std.text.from_utf8_lossy(s[from..end])
+}
+
+/// The page as UTF-8 with single line ends and without control characters. Bytes that aren't UTF-8 are
+/// read as Windows-1252, which is what old books really use.
+fn plain(b: [u8]) -> Vec<u8> fails { Broken } {
+    if b.len() >= 2 && ((b[0] == 0xFF && b[1] == 0xFE) || (b[0] == '<' && b[1] == 0)) { return clean(wide(b[(if b[0] == 0xFF { 2u64 } else { 0u64 })..], false)) }
+    if b.len() >= 2 && ((b[0] == 0xFE && b[1] == 0xFF) || (b[0] == 0 && b[1] == '<')) { return clean(wide(b[(if b[0] == 0xFE { 2u64 } else { 0u64 })..], true)) }
+    let s: [u8] = if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { b[3..] } else { b }
+    if (try std.bytes.validate_utf8(s)) is .Ok(_) { return clean(s) }
+    let name = declared(s)
+    if !(name.is_empty() || name.starts_with("utf") || name.contains("8859-1") || name.contains("latin") || name.contains("1252") || name.contains("ascii")) { fail Broken { at: 0 } }
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() + s.len() / 8)
+    let i: u64 = 0
+    while i < s.len() {
+        let width = character(s, i)
+        if width > 0 { for k in i..i + width { out.push(s[k]) }; i += width }
+        else { let _ = out.push_scalar(std.text.windows_1252_char(s[i])); i += 1 }
+    }
+    clean(out)
+}
+
+/// How long the UTF-8 character at `i` is; 0 when there is none.
+fn character(s: [u8], i: u64) -> u64 {
+    let n: u64 = if s[i] < 0x80 { 1 } else if s[i] >= 0xC2 && s[i] < 0xE0 { 2 } else if s[i] >= 0xE0 && s[i] < 0xF0 { 3 } else if s[i] >= 0xF0 && s[i] < 0xF5 { 4 } else { 0 }
+    if n == 0 || i + n > s.len() { return 0 }
+    if (try std.bytes.validate_utf8(s[i..i + n])) is .Ok(_) { n } else { 0 }
+}
+
+fn clean(s: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s[i] >= 32 || s[i] == '\n' || s[i] == '\t' { continue }
+        out.push_bytes(s[from..i])
+        from = i + 1
+        if s[i] == '\r' && !(from < s.len() && s[from] == '\n') { out.push_byte('\n') }
+    }
+    out.push_bytes(s[from..])
+    out.into_vec()
+}
+
+/// Adds text with "&amp;", "&#8212;" and other names undone. A name nobody knows stays as it is.
+fn decode(s: [u8], value: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] != '&' {
+            let end = std.bytes.find_byte(s, i, s.len(), '&')
+            if value { for k in i..end { out.push_byte(if space(s[k]) { ' ' } else { s[k] }) } } else { out.push_bytes(s[i..end]) }
+            i = end
+            continue
+        }
+        let end = i + 1
+        while end < s.len() && end - i < 34 && (std.text.is_ascii_alnum(s[end]) || s[end] == '#') { end += 1 }
+        if end < s.len() && s[end] == ';' {
+            if end > i + 2 && s[i + 1] == '#' {
+                let c = number(s[i + 2..end])
+                if c != 0 { let _ = out.push_scalar(c); i = end + 1; continue }
+            } else {
+                let known: [u8; 8] = [0; 8]
+                let n = html.named_entity_into(s[i + 1..end], mut known)
+                if n > 0 { out.push_bytes(known[0..n]); i = end + 1; continue }
+            }
+        }
+        out.push_byte('&')
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The character with this number, "8212" or "x2014"; 0 when there is none.
+fn number(s: [u8]) -> u32 {
+    let hex = s[0] == 'x' || s[0] == 'X'
+    let v: u32 = 0
+    for i in (if hex { 1u64 } else { 0u64 })..s.len() {
+        let d = std.enc.HEX_VALUES[s[i].to_u64()].to_u32()
+        if d >= (if hex { 16u32 } else { 10u32 }) || v > 0x10FFFF { return 0 }
+        v = v * (if hex { 16 } else { 10 }) + d
+    }
+    if v > 0x10FFFF || (v >= 0xD800 && v < 0xE000) { return 0xFFFD }
+    if v < 32 && v != 9 && v != 10 { if v == 13 { 10 } else { 0 } } else { v }
+}
+
+// ---- Reading ----
+
+/// Names that belong together, as "p" in "li p td".
+pub fn one_of(name: str, names: view str) -> bool {
+    let n: [u8] = name
+    let all: [u8] = names
+    if n.is_empty() { return false }
+    let from: u64 = 0
+    while from < all.len() {
+        let end = std.bytes.find_byte(all, from, all.len(), ' ')
+        if end - from == n.len() && std.bytes.eq_ignore_ascii_case(all, from, end, name) { return true }
+        from = end + 1
+    }
+    false
+}
+
+const EMPTY: str = "area base br col embed hr img input link meta param source track wbr"
+const IN_HEAD: str = "title meta link style script base"
+/// A new one of these ends an open paragraph.
+const ENDS_P: str = "address article aside blockquote center div dl fieldset figure figcaption footer form h1 h2 h3 h4 h5 h6 header hr main nav ol p pre section table ul"
+
+struct Reader { doc: Doc, rules: Rules, open: Vec<u64>, known: Vec<str>, body: bool = false, done: bool = false }
+
+fn Reader.strict(r: Reader) -> bool { r.rules == .Xml }
+
+/// What new nodes go in.
+fn Reader.top(r: Reader) -> u64 {
+    if !r.open.is_empty() { r.open[r.open.len() - 1] } else if r.rules == .Html { if r.body { 2 } else { 1 } } else { NONE }
+}
+
+fn Reader.enter_body(mut r: Reader) { if !r.body { r.body = true; r.open.clear() } }
+
+fn Reader.text(mut r: Reader, s: [u8], kind: Kind, at: u64) fails { Broken } {
+    if s.is_empty() { return }
+    let nothing = blank(s)
+    if r.rules == .Html && r.open.is_empty() && !r.body { if nothing { return }; r.enter_body() }
+    let parent = r.top()
+    if parent == NONE { if r.strict() && !nothing { fail Broken { at } }; return }
+    let words = if kind == .Text { decode(s, false) } else { std.text.from_utf8_lossy(s) }
+    // A stray "<" divides text that belongs together.
+    let last = r.doc.nodes[parent].last
+    if !r.strict() && kind == .Text && last != NONE && r.doc.nodes[last].kind == .Text { r.doc.nodes[last].text.push(words); return }
+    let _ = r.doc.add(parent, kind, "", move words, [])
+}
+
+/// Ends the nearest open one of `names`, unless one of `within` is nearer.
+fn Reader.end_open(mut r: Reader, names: view str, within: view str) {
+    let i = r.open.len()
+    while i > 0 {
+        i -= 1
+        let hit = one_of(r.doc.nodes[r.open[i]].name, names)
+        if !hit && one_of(r.doc.nodes[r.open[i]].name, within) { return }
+        if hit { r.open.truncate(i); return }
+    }
+}
+
+fn Reader.end_tag(mut r: Reader, name: str) {
+    if r.rules == .Html && one_of(name, "html head body") { return }
+    // One that was never opened is skipped. The end of a cell's text never ends the table.
+    r.end_open(name, if r.rules == .Html && !one_of(name, "table thead tbody tfoot tr td th") { "td th" } else { "" })
+}
+
+/// Reads "name="value"" pairs from `i`. Returns where the tag ends, after its ">", and whether it is "<br/>".
+fn Reader.attrs(r: Reader, s: [u8], from: u64, mut out: Vec<Attr>) -> (u64, bool) fails { Broken } {
+    let i = from
+    loop {
+        while i < s.len() && space(s[i]) { i += 1 }
+        if i >= s.len() { if r.strict() { fail Broken { at: from } }; return (i, false) }
+        if s[i] == '>' { return (i + 1, false) }
+        if s[i] == '/' { if i + 1 < s.len() && s[i + 1] == '>' { return (i + 2, true) }; if r.strict() { fail Broken { at: i } }; i += 1; continue }
+        let start = i
+        while i < s.len() && !space(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' { i += 1 }
+        if i == start || std.bytes.find_byte2(s, start, i, '"', '<') < i { if r.strict() { fail Broken { at: start } }; if i == start { i += 1; continue } }
+        let name = s[start..i]
+        while i < s.len() && space(s[i]) { i += 1 }
+        let value: [u8] = s[i..i]
+        if i < s.len() && s[i] == '=' {
+            i += 1
+            while i < s.len() && space(s[i]) { i += 1 }
+            if i < s.len() && (s[i] == '"' || s[i] == '\'') {
+                let end = std.bytes.find_byte(s, i + 1, s.len(), s[i])
+                if end == s.len() {
+                    if r.strict() { fail Broken { at: i } }
+                    end = std.bytes.find_byte(s, i, s.len(), '>')
+                    value = s[std.num.min(i + 1, end)..end]
+                    i = end
+                } else { value = s[i + 1..end]; i = end + 1 }
+            } else {
+                if r.strict() { fail Broken { at: i } }
+                let begin = i
+                while i < s.len() && !space(s[i]) && s[i] != '>' { i += 1 }
+                value = s[begin..i]
+            }
+        } else if r.strict() { fail Broken { at: i } }
+        let whole = std.text.from_utf8_lossy(name)
+        let (prefix, own) = divided(whole)
+        let again = false
+        for a in out { if a.name == own && a.prefix == prefix { again = true } }
+        if !again { out.push(Attr { prefix, name: own, value: decode(value, true) }) }
+    }
+}
+
+/// "xlink:href" as its two parts.
+fn divided(s: str) -> (str, str) {
+    match s.find(":") ?? s.len() {
+        at if at == 0 || at + 1 >= s.len() => ("", s.clone())
+        at => (s[0..at].clone(), s[at + 1..].clone())
+    }
+}
+
+fn Reader.start_tag(mut r: Reader, s: [u8], at: u64) -> u64 fails { Broken } {
+    let i = at + 1
+    while i < s.len() && !space(s[i]) && s[i] != '/' && s[i] != '>' && s[i] != '<' { i += 1 }
+    let name = std.text.from_utf8_lossy(s[at + 1..i])
+    let attrs: Vec<Attr> = []
+    let (end, closed) = r.attrs(s, i, mut attrs)?
+    for a in attrs { if a.prefix == "xmlns" { r.known.push(a.name.clone()) } }
+    attrs.retain { a => a.prefix != "xmlns" && !(a.prefix.is_empty() && a.name == "xmlns") }
+    let whole = name.clone()
+    if r.rules == .Html { name = std.text.ascii_lower_str(name) }
+    else {
+        let (prefix, own) = divided(name)
+        if !prefix.is_empty() && r.known.contains(prefix) { name = own }
+    }
+    if r.rules == .Html {
+        if one_of(name, "html head") { return end }
+        if name == "body" { r.enter_body(); if r.doc.nodes[2].attrs.is_empty() { r.doc.nodes[2].attrs = attrs }; return end }
+        if !r.body && !one_of(name, IN_HEAD) { r.enter_body() }
+        if one_of(name, ENDS_P) { r.end_open("p", "td th table caption") }
+        if name == "li" { r.end_open("li", "ul ol table") }
+        if one_of(name, "dt dd") { r.end_open("dt dd", "dl table") }
+        if one_of(name, "td th") { r.end_open("td th", "tr table") }
+        if name == "tr" { r.end_open("tr", "table") }
+        if one_of(name, "thead tbody tfoot") { r.end_open("thead tbody tfoot", "table") }
+        if name == "option" { r.end_open("option", "select") }
+    }
+    let parent = r.top()
+    // Only one element can be outermost.
+    if r.rules != .Html && parent == NONE && !r.doc.nodes.is_empty() { if r.strict() { fail Broken { at } }; return end }
+    let empty = closed || (r.rules == .Html && one_of(name, EMPTY))
+    let raw = r.rules == .Html && one_of(name, "script style title")
+    let n = r.doc.add(parent, .Element, name.clone(), "", move attrs)
+    if empty { if r.open.is_empty() && r.rules != .Html { r.done = true }; return end }
+    if raw {
+        // Nothing in these is a tag but their own end.
+        let stop = end
+        while stop < s.len() && !(s[stop] == '<' && starts(s, stop + 1, "/") && starts(s, stop + 2, name)) { stop += 1 }
+        let words = if name == "title" { decode(s[end..stop], false) } else { std.text.from_utf8_lossy(s[end..stop]) }
+        if !words.is_empty() { let _ = r.doc.add(n, .Text, "", move words, []) }
+        return if stop < s.len() { std.num.min(std.bytes.find_byte(s, stop, s.len(), '>') + 1, s.len()) } else { stop }
+    }
+    // An end tag is compared with the name as it was written.
+    if r.strict() && whole != name { r.doc.nodes[n].text = whole }
+    if r.open.len() >= MAX_DEPTH { fail Broken { at } }
+    r.open.push(n)
+    end
+}
+
+/// After "<!DOCTYPE …>", which can have a list in "[…]" with more of the same in it.
+fn past_declaration(s: [u8], from: u64) -> u64 {
+    let depth: u64 = 0
+    let i = from
+    while i < s.len() {
+        let b = s[i]
+        if (b == '"' || b == '\'') && depth == 0 {
+            let end = std.bytes.find_byte(s, i + 1, s.len(), b)
+            if end < s.len() { i = end }
+        }
+        else if starts(s, i, "<!--") { i = find(s, i, "-->"); if i >= s.len() { return i } }
+        else if b == '[' { depth += 1 }
+        else if b == ']' && depth > 0 { depth -= 1 }
+        else if b == '>' && depth == 0 { return i + 1 }
+        i += 1
+    }
+    s.len()
+}
+
+fn parse(s: [u8], rules: Rules) -> Doc fails { Broken } {
+    let r = Reader { doc: Doc { nodes: [] }, rules, open: [], known: ["xml"] }
+    if rules == .Html {
+        let _ = r.doc.add(NONE, .Element, "html", "", [])
+        let _ = r.doc.add(0, .Element, "head", "", [])
+        let _ = r.doc.add(0, .Element, "body", "", [])
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let tag = std.bytes.find_byte(s, i, s.len(), '<')
+        if tag > i { r.text(s[i..tag], .Text, i)?; i = tag; continue }
+        let b: u8 = if i + 1 < s.len() { s[i + 1] } else { 0 }
+        if starts(s, i, "<!--") {
+            let end = find(s, i + 4, "-->")
+            if end == s.len() {
+                if r.strict() { fail Broken { at: i } }
+                // Never ended: only this much is left out, not the rest of the page.
+                i = std.num.min(std.bytes.find_byte(s, i, s.len(), '>') + 1, s.len())
+                continue
+            }
+            if r.top() != NONE { let _ = r.doc.add(r.top(), .Other, "", std.text.from_utf8_lossy(s[i + 4..end]), []) }
+            i = end + 3
+        } else if starts(s, i, "<![CDATA[") {
+            let end = find(s, i + 9, "]]>")
+            if end == s.len() && r.strict() { fail Broken { at: i } }
+            r.text(s[i + 9..end], .Cdata, i)?
+            i = std.num.min(end + 3, s.len())
+        } else if b == '!' { i = past_declaration(s, i + 2) }
+        else if b == '?' {
+            let end = find(s, i + 2, "?>")
+            if end == s.len() { if r.strict() { fail Broken { at: i } }; i = std.num.min(std.bytes.find_byte(s, i, s.len(), '>') + 1, s.len()); continue }
+            let from = i + 2
+            while from < end && !space(s[from]) { from += 1 }
+            while from < end && space(s[from]) { from += 1 }
+            if r.top() != NONE { let _ = r.doc.add(r.top(), .Other, "", std.text.from_utf8_lossy(s[from..end]), []) }
+            i = end + 2
+        } else if b == '/' {
+            let end = std.bytes.find_byte2(s, i + 2, s.len(), '>', '<')
+            if r.strict() && (end == s.len() || s[end] == '<') { fail Broken { at: i } }
+            let stop = end
+            while stop > i + 2 && space(s[stop - 1]) { stop -= 1 }
+            let name = std.text.from_utf8_lossy(s[i + 2..stop])
+            if r.strict() { r.end_strict(name, i)? }
+            else {
+                let (prefix, own) = divided(name)
+                r.end_tag(if r.rules != .Html && r.known.contains(prefix) { own } else { name })
+            }
+            i = if end < s.len() && s[end] == '>' { end + 1 } else { end }
+        } else if std.text.is_ascii_alnum(b) && !std.text.is_ascii_digit(b) || b == '_' || b == ':' || b >= 0x80 { i = r.start_tag(s, i)? }
+        else { if r.strict() { fail Broken { at: i } }; r.text(b"&lt;", .Text, i)?; i += 1 }
+    }
+    if r.strict() && !(r.done && r.open.is_empty()) { fail Broken { at: s.len() } }
+    if r.doc.nodes.is_empty() { fail Broken { at: 0 } }
+    r.doc
+}
+
+/// In XML an end tag must be of the element that was opened last, spelled the same.
+fn Reader.end_strict(mut r: Reader, name: str, at: u64) fails { Broken } {
+    if r.open.is_empty() { fail Broken { at } }
+    let n = r.open[r.open.len() - 1]
+    if (if r.doc.nodes[n].text.is_empty() { r.doc.nodes[n].name != name } else { r.doc.nodes[n].text != name }) { fail Broken { at } }
+    r.doc.nodes[n].text = ""
+    let _ = r.open.pop() ?? 0
+    if r.open.is_empty() { r.done = true }
+}
+
+/// Reads a page: as XML, or, when it breaks the rules of XML, as browsers would.
+pub fn read(b: [u8]) -> Doc fails { Broken } {
+    let s = plain(b)?
+    match move try parse(s, .Xml) { .Ok(d) => d, .Err(_) => parse(s, .Html)? }
+}
+
+/// Reads a list, such as the one of all files, where a mistake must not hide the rest.
+pub fn read_list(b: [u8]) -> Doc fails { Broken } {
+    let s = plain(b)?
+    match move try parse(s, .Xml) { .Ok(d) => d, .Err(_) => parse(s, .Loose)? }
+}

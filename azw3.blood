@@ -1,0 +1,392 @@
+/// Writes an AZW3: numbered records, like a MOBI. The first describes the book; then comes all text as
+/// one long web page, compressed in pieces of 4096 bytes; then indexes that say where each page and
+/// chapter is; then the pictures. In the text each page is stored as a "skeleton", which is the page
+/// without what is in it, followed by "fragments" of about 8 KB that the Kindle puts in at the places
+/// the index names. A link names a fragment and a place in it.
+///
+/// The same book always gives the same bytes, so that a send that stopped can be finished.
+namespace kindledrop_blood.azw3
+
+const NONE: u64 = 0xFFFF_FFFF
+const PIECE: u64 = 4096
+const INDEX_ROOM: u64 = 60000
+
+pub struct Skeleton { at: u64, len: u64, fragments: u64 }
+/// `insert` is where in the whole text it goes, `start` where it is in its page, `aid` what it goes in.
+pub struct Fragment { page: u64, insert: u64, start: u64, len: u64, aid: str }
+pub struct Chapter { label: str, depth: u64, parent: Option<u64>, first: Option<u64> = .None, last: u64 = 0, at: u64 = 0, len: u64 = 0, fragment: u64 = 0, off: u64 = 0 }
+/// A whole book, ready to be written. When `cover` is true, the first picture is the cover.
+pub struct Book {
+    title: str, publisher: str, date: str, language: str, source: str, authors: Vec<str>, cover: bool
+    text: Vec<u8>, skeletons: Vec<Skeleton>, fragments: Vec<Fragment>, chapters: Vec<Chapter>, pictures: Vec<Vec<u8>>, styles: Vec<Vec<u8>>
+    /// The cover made small, for the Kindle's library; empty when there is none.
+    small: Vec<u8>
+}
+
+@derive(Copy, Eq, Show) pub struct TooLarge {}
+
+// ---- Numbers ----
+
+fn put16(mut o: Vec<u8>, v: u64) { o.push_u16_be((v & 0xFFFF).to_u16()) }
+fn put32(mut o: Vec<u8>, v: u64) { o.push_u32_be((v & 0xFFFF_FFFF).to_u32()) }
+fn put_all(mut o: Vec<u8>, values: [u64]) { for v in values { put32(mut o, v) } }
+fn put_str(mut o: Vec<u8>, s: str) { o.push_bytes(std.bytes.of_str(s).view_of()) }
+fn zeros(mut o: Vec<u8>, n: u64) { for _i in 0..n { o.push(0) } }
+fn align4(mut o: Vec<u8>) { while o.len() % 4 != 0 { o.push(0) } }
+
+/// A number in groups of 7 bits; the last one is marked.
+fn put_num(mut o: Vec<u8>, v: u64) {
+    let shift: u64 = 28
+    while shift > 0 { if v >> shift != 0 { o.push((v >> shift & 127).to_u8()) }; shift -= 7 }
+    o.push((v & 127).to_u8() | 128)
+}
+
+/// A number in the digits 0–9 and A–V.
+pub fn base32(v: u64, digits: u64) -> str {
+    let all: [u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV"
+    let out = ""
+    for i in 0..digits { let shift = (digits - 1 - i) * 5; out.push_byte(all[v >> shift & 31]) }
+    out
+}
+
+fn padded(v: u64, digits: u64) -> str {
+    let s = "$v"
+    let out = ""
+    for _i in s.len()..std.num.max(digits, s.len()) { out.push_byte('0') }
+    out.push(s)
+    out
+}
+
+// ---- Indexes: entries with a name and numbers, in records of less than 64 KB, and texts they point to ----
+
+struct Index { now: Vec<u8> = [], places: Vec<u8> = [], names: Vec<u8> = [], done: Vec<Vec<u8>> = [], texts: Vec<Vec<u8>> = [], here: u64 = 0, total: u64 = 0, last: str = "" }
+
+fn index_head(kind: u64, second: u64, places: u64, count: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    put_str(mut o, "INDX")
+    put_all(mut o, [192, 0, kind, second, places, count])
+    o
+}
+
+fn Index.end_record(mut x: Index) {
+    if x.here == 0 { return }
+    align4(mut x.now)
+    let o = index_head(1, 0, 192 + x.now.len(), x.here)
+    put_all(mut o, [NONE, NONE])
+    zeros(mut o, 192 - o.len())
+    o.push_bytes(x.now)
+    put_str(mut o, "IDXT")
+    o.push_bytes(x.places)
+    align4(mut o)
+    x.done.push(o)
+    // The first record tells the last name in this one, and how many there are.
+    x.names.push(x.last.len().to_u8())
+    put_str(mut x.names, x.last)
+    put16(mut x.names, x.here)
+    x.now.clear()
+    x.places.clear()
+    x.here = 0
+}
+
+fn Index.entry(mut x: Index, name: str, control: u64, values: [u64]) {
+    if x.now.len() > INDEX_ROOM { x.end_record() }
+    put16(mut x.places, 192 + x.now.len())
+    x.now.push(name.len().to_u8())
+    put_str(mut x.now, name)
+    x.now.push(control.to_u8())
+    for v in values { put_num(mut x.now, v) }
+    x.last = name.clone()
+    x.here += 1
+    x.total += 1
+}
+
+fn Index.text(mut x: Index, s: str) -> u64 {
+    if x.texts.is_empty() || x.texts[x.texts.len() - 1].len() + s.len() + 8 > INDEX_ROOM { x.texts.push([]) }
+    let i = x.texts.len() - 1
+    let at = i * 0x10000 + x.texts[i].len()
+    put_num(mut x.texts[i], s.len())
+    put_str(mut x.texts[i], s)
+    at
+}
+
+/// Adds the index's records and returns the number of its first. `tags` says what the numbers of each
+/// entry are: for each kind its number, how many go together, its bit in the control byte, and 0.
+fn Index.finish(move whole: Index, mut records: Vec<Vec<u8>>, tags: [u8]) -> u64 {
+    let x = whole
+    x.end_record()
+    let base = 192 + 12 + tags.len()
+    let o = index_head(0, 2, (base + x.names.len() + 3) / 4 * 4, x.done.len())
+    put_all(mut o, [65001, NONE, x.total, 0, 0, 0, x.texts.len()])
+    zeros(mut o, 180 - o.len())
+    put_all(mut o, [192, 0, 0])
+    put_str(mut o, "TAGX")
+    put_all(mut o, [12 + tags.len(), 1])
+    o.push_bytes(tags)
+    let places: Vec<u8> = []
+    let i: u64 = 0
+    while i < x.names.len() { put16(mut places, base + i); i += x.names[i].to_u64() + 3 }
+    o.push_bytes(x.names)
+    align4(mut o)
+    put_str(mut o, "IDXT")
+    o.push_bytes(places)
+    align4(mut o)
+    let first = records.len()
+    records.push(o)
+    for r in move x.done { records.push(r) }
+    for t in move x.texts { let r = t; align4(mut r); records.push(r) }
+    first
+}
+
+fn fragment_index(b: Book, mut records: Vec<Vec<u8>>) -> u64 {
+    let x = Index {}
+    for i in 0..b.fragments.len() {
+        let f = b.fragments[i]
+        let text = x.text("P-//*[@aid='${f.aid}']")
+        x.entry(padded(f.insert, 10), 15, [text, f.page, i, f.start, f.len])
+    }
+    x.finish(mut records, [2, 1, 1, 0, 3, 1, 2, 0, 4, 1, 4, 0, 6, 2, 8, 0, 0, 0, 0, 1])
+}
+
+fn skeleton_index(b: Book, mut records: Vec<Vec<u8>>) -> u64 {
+    let x = Index {}
+    for i in 0..b.skeletons.len() {
+        let k = b.skeletons[i]
+        // Everything is there twice.
+        x.entry("SKEL${padded(i, 10)}", 10, [k.fragments, k.fragments, k.at, k.len, k.at, k.len])
+    }
+    x.finish(mut records, [1, 1, 3, 0, 6, 2, 12, 0, 0, 0, 0, 1])
+}
+
+fn chapter_index(b: Book, mut records: Vec<Vec<u8>>) -> u64 {
+    let x = Index {}
+    let digits: u64 = 2
+    while b.chapters.len() >> (digits * 4) != 0 { digits += 1 }
+    for i in 0..b.chapters.len() {
+        let c = b.chapters[i]
+        let values = [c.at, c.len, x.text(c.label), c.depth].to_vec()
+        let control: u64 = 0x8F
+        if c.parent is .Some(p) { control |= 16; values.push(p) }
+        if c.first is .Some(f) { control |= 96; values.push(f); values.push(c.last) }
+        values.push(c.fragment)
+        values.push(c.off)
+        let name = ""
+        std.text.push_hex_u64_upper(mut name, i, digits)
+        x.entry(name, control, values)
+    }
+    x.finish(mut records, [1, 1, 1, 0, 2, 1, 2, 0, 3, 1, 4, 0, 4, 1, 8, 0, 21, 1, 16, 0, 22, 1, 32, 0, 23, 1, 64, 0, 6, 2, 128, 0, 0, 0, 0, 1])
+}
+
+// ---- Compression ----
+
+const NO_PLACE: u32 = 0xFFFF_FFFF
+
+fn hash3(s: [u8], i: u64) -> u64 { (s[i].to_u64() * 961 + s[i + 1].to_u64() * 31 + s[i + 2].to_u64()) & 4095 }
+
+/// PalmDOC compression: copies of 3 to 10 bytes from up to 2047 back, and a space with the letter after
+/// it. `last` and `before` are room to work in: where three bytes like these were last, and before that.
+fn squeeze(mut o: Vec<u8>, s: [u8], mut last: Vec<u32>, mut before: Vec<u32>) {
+    let n = s.len()
+    for i in 0..last.len() { last[i] = NO_PLACE }
+    let i: u64 = 0
+    while i < n {
+        let best: u64 = 0
+        let from: u64 = 0
+        let step: u64 = 1
+        if i + 3 <= n {
+            let tries: u64 = 48
+            let at = last[hash3(s, i)]
+            while at != NO_PLACE && i - at.to_u64() <= 2047 && tries > 0 {
+                tries -= 1
+                let k: u64 = 0
+                while k < 10 && i + k < n && s[at.to_u64() + k] == s[i + k] { k += 1 }
+                if k > best { best = k; from = at.to_u64() }
+                if best == 10 { break }
+                at = before[at.to_u64()]
+            }
+        }
+        let c = s[i]
+        if best >= 3 { put16(mut o, 0x8000 | (i - from) << 3 | (best - 3)); step = best }
+        else if c == ' ' && i + 1 < n && s[i + 1] >= 0x40 && s[i + 1] < 0x80 { o.push(s[i + 1] ^ 0x80); step = 2 }
+        else if c == 0 || (c >= 9 && c < 0x80) { o.push(c) }
+        else {
+            while step < 8 && i + step < n && ((s[i + step] != 0 && s[i + step] < 9) || s[i + step] >= 0x80) { step += 1 }
+            o.push(step.to_u8())
+            o.push_bytes(s[i..i + step])
+        }
+        for j in i..i + step {
+            if j + 3 > n { break }
+            let h = hash3(s, j)
+            before[j] = last[h]
+            last[h] = j.to_u32()
+        }
+        i += step
+    }
+}
+
+// ---- The whole file ----
+
+struct Extras { all: Vec<u8> = [], count: u64 = 0 }
+fn Extras.text(mut x: Extras, kind: u64, s: str) {
+    if s.is_empty() { return }
+    put_all(mut x.all, [kind, s.len() + 8])
+    put_str(mut x.all, s)
+    x.count += 1
+}
+fn Extras.number(mut x: Extras, kind: u64, v: u64) { put_all(mut x.all, [kind, 12, v]); x.count += 1 }
+
+fn language_code(language: str) -> u64 {
+    if language.len() < 2 { return 0 }
+    match std.text.ascii_lower_str(std.text.from_utf8_lossy(std.bytes.of_str(language)[0..2])) {
+        "en" => 9, "de" => 7, "fr" => 12, "es" => 10, "it" => 16, "pt" => 22, "nl" => 19, "ja" => 17, "zh" => 4, "ru" => 25
+        "el" => 8, "hi" => 57, "te" => 74, "kn" => 75, "ta" => 73, "ml" => 76, "mr" => 78, "gu" => 71, "ar" => 1, "pl" => 21, "sv" => 29, "da" => 6, "fi" => 11, "tr" => 31
+        _ => 0
+    }
+}
+
+/// An id that is always the same for this book, from what is in it.
+fn id_of(hash: [u8; 32]) -> str {
+    let out = ""
+    for i in 0u64..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let b = if i == 6 { hash[i] & 15 | 0x40 } else if i == 8 { hash[i] & 15 | 0x80 } else { hash[i] }
+        std.text.push_hex_u64(mut out, b.to_u64(), 2)
+    }
+    out
+}
+
+pub fn write(move book: Book) -> Vec<u8> fails { TooLarge } {
+    let b = book
+    // The first is written last.
+    let records: Vec<Vec<u8>> = [[]]
+
+    // The pages, then each style sheet, make one text; "FDST" says where each begins and ends.
+    let flows = std.mem.take(mut b.text)
+    let sizes: Vec<u8> = []
+    put_all(mut sizes, [0, flows.len()])
+    for s in b.styles { put32(mut sizes, flows.len()); flows.push_bytes(s); put32(mut sizes, flows.len()) }
+    let last = Vec.filled<u32>(4096, NO_PLACE)
+    let before = Vec.filled<u32>(PIECE, NO_PLACE)
+    let packed: u64 = 0
+    let at: u64 = 0
+    while at < flows.len() {
+        let end = std.num.min(at + PIECE, flows.len())
+        let o: Vec<u8> = Vec.with_capacity<u8>(PIECE)
+        squeeze(mut o, flows[at..end], mut last, mut before)
+        // The rest of a character that a piece cuts in two follows it, and how many bytes that is.
+        let more: u64 = 0
+        while end + more < flows.len() && more < 3 && (flows[end + more] & 0xC0) == 0x80 { more += 1 }
+        o.push_bytes(flows[end..end + more])
+        o.push(more.to_u8())
+        packed += o.len()
+        records.push(o)
+        at = end
+    }
+    let texts = records.len() - 1
+    if packed % 4 != 0 { records.push(Vec.filled<u8>(4 - packed % 4, 0)) }
+    let after = records.len()
+    let fragments = fragment_index(b, mut records)
+    let skeletons = skeleton_index(b, mut records)
+    let chapters = chapter_index(b, mut records)
+    let small = b.pictures.len()
+    if !b.small.is_empty() { b.pictures.push(std.mem.take(mut b.small)) }
+    let count = b.pictures.len()
+    let pictures = if count == 0 { NONE } else { records.len() }
+    for p in move b.pictures { records.push(p) }
+    let flow_count = 1 + b.styles.len()
+
+    let o: Vec<u8> = []
+    put_str(mut o, "FDST")
+    put_all(mut o, [12, flow_count])
+    o.push_bytes(sizes)
+    let fdst = records.len()
+    records.push(o)
+    let flis: Vec<u8> = []
+    put_str(mut flis, "FLIS")
+    put_all(mut flis, [8, 65 << 16, 0, NONE, 1 << 16 | 3, 3, 1, NONE])
+    records.push(flis)
+    let fcis: Vec<u8> = []
+    put_str(mut fcis, "FCIS")
+    put_all(mut fcis, [20, 16, 2, 0, flows.len(), 0, 40, 0, 40, 8, 1 << 16 | 1, 0])
+    records.push(fcis)
+    records.push([0xE9, 0x8E, 0x0D, 0x0A])
+
+    // Told apart from copies that KindleDrop made as an "EBOK", for which the Kindle remembers a blank cover.
+    let mark: Vec<u8> = []
+    put_str(mut mark, "PDOC")
+    mark.push_bytes(std.crypto.sha256(flows))
+    let hash = std.crypto.sha256(mark)
+    let x = Extras {}
+    x.text(524, if b.language.is_empty() { "en" } else { b.language })
+    x.text(503, b.title)
+    for a in b.authors { x.text(100, a) }
+    x.text(101, b.publisher)
+    x.text(106, b.date)
+    x.text(112, b.source)
+    x.text(113, id_of(hash))
+    // A Kindle asks Amazon for the cover of an "EBOK", and shows a blank one when Amazon doesn't know the
+    // book. The cover of a "PDOC" it takes from the file.
+    x.text(501, "PDOC")
+    x.text(108, "KindleDrop")
+    x.number(204, 202)
+    x.number(205, 2)
+    x.number(206, 9)
+    x.number(207, 0)
+    if b.cover && count > 0 {
+        x.number(201, 0)
+        x.number(203, 0)
+        x.number(202, if small < count { small } else { 0 })
+        x.text(129, "kindle:embed:0001")
+    }
+    x.number(125, count)
+    x.number(131, 0)
+    let extra = x.all.len() + 12
+    let gap = (4 - extra % 4) % 4
+
+    let h: Vec<u8> = []
+    put16(mut h, 2)
+    put16(mut h, 0)
+    put32(mut h, flows.len())
+    put16(mut h, texts)
+    put16(mut h, PIECE)
+    put32(mut h, 0)
+    put_str(mut h, "MOBI")
+    put_all(mut h, [264, 2, 65001])
+    h.push_bytes(hash[16..20])
+    put32(mut h, 8)
+    for _i in 0..10 { put32(mut h, NONE) }
+    put_all(mut h, [after, 280 + extra + gap, b.title.len(), language_code(b.language), 0, 0, 8, pictures])
+    zeros(mut h, 16)
+    put32(mut h, 0x50)
+    zeros(mut h, 32)
+    put_all(mut h, [NONE, NONE])
+    zeros(mut h, 20)
+    put_all(mut h, [fdst, flow_count, fdst + 2, 1, fdst + 1, 1, 0, 0, NONE, 0, NONE, NONE])
+    // The 1: pieces end with the rest of a character.
+    put_all(mut h, [1, chapters, fragments, skeletons, NONE, NONE, NONE, 0, NONE, 0])
+    put_str(mut h, "EXTH")
+    put_all(mut h, [extra, x.count])
+    h.push_bytes(x.all)
+    zeros(mut h, gap)
+    put_str(mut h, b.title)
+    zeros(mut h, 2048)
+    align4(mut h)
+    records[0] = h
+
+    // The file: a short name, dates that never change, and where each record is.
+    let size = 78 + records.len() * 8 + 2
+    for r in records { size += r.len() }
+    if records.len() > 65535 || size > 0xFFFF_FFFF { fail TooLarge {} }
+    let out: Vec<u8> = Vec.with_capacity<u8>(size)
+    let title = std.bytes.of_str(b.title)
+    for i in 0u64..32 { out.push(if i >= 31 || i >= title.len() { 0 } else if std.text.is_ascii_alnum(title[i]) { title[i] } else { '_' }) }
+    put_all(mut out, [0, 1600000000, 1600000000])
+    zeros(mut out, 16)
+    put_str(mut out, "BOOKMOBI")
+    put_all(mut out, [records.len() * 2 - 1, 0])
+    put16(mut out, records.len())
+    let place = 78 + records.len() * 8 + 2
+    for i in 0..records.len() { put_all(mut out, [place, i * 2]); place += records[i].len() }
+    zeros(mut out, 2)
+    for r in records { out.push_bytes(r) }
+    out
+}

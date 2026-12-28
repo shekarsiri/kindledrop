@@ -385,3 +385,24 @@ void kc_carry(uint64_t from, uint64_t to, const char *title, const char *author,
     }
     pthread_mutex_unlock(&g_lock);
 }
+
+/* A book made from another one starts with that one's cover and titles, so it needs no look inside. */
+uint32_t kc_like(uint64_t from, uint64_t to) {
+    char was[4096], now[4096];
+    uint32_t done = 0;
+    pthread_mutex_lock(&g_lock);
+    load();
+    Rec *old = known(from);
+    if (old && old->cover && *old->title && from != to && !known(to) && cover_path(from, was, sizeof was) && cover_path(to, now, sizeof now)) {
+        size_t len;
+        uint8_t *b = mf_read(was, 8u << 20, &len);
+        if (b && mf_write(now, b, len)) {
+            Rec r = {to, 0, old->number, 1, strdup(old->title), strdup(old->author), strdup(old->series)};
+            if (r.title && r.author && r.series) { save(&r); put(r); done = 1; }
+            else { free(r.title); free(r.author); free(r.series); }
+        }
+        free(b);
+    }
+    pthread_mutex_unlock(&g_lock);
+    return done;
+}

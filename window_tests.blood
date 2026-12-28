@@ -1,7 +1,7 @@
 /// Runs the window's own `on_msg` against a pretend Kindle: no window and no device.
 namespace kindledrop_blood
 
-struct Fake { now: str = "", polls: u64 = 0, sent: Vec<str> = [], starts: u64 = 0, busy: bool = false, out: bool = false, locked: bool = false, extra: Vec<str> = [], deleted: Vec<str> = [], saved: str = "", looks: u64 = 0, outer: Vec<str> = [], moves: Vec<str> = [], traced: bool = false, traces: u64 = 0, blocked: u64 = 0, kept: Vec<str> = [], binned: Vec<str> = [], made: Vec<str> = [] }
+struct Fake { alike: Vec<str> = [], now: str = "", polls: u64 = 0, sent: Vec<str> = [], starts: u64 = 0, busy: bool = false, out: bool = false, locked: bool = false, extra: Vec<str> = [], deleted: Vec<str> = [], saved: str = "", looks: u64 = 0, outer: Vec<str> = [], moves: Vec<str> = [], traced: bool = false, traces: u64 = 0, blocked: u64 = 0, kept: Vec<str> = [], binned: Vec<str> = [], made: Vec<str> = [], converted: Vec<str> = [], tidied: Vec<str> = [] }
 
 service FakeKindle {
     fn sent() -> Vec<str>
@@ -14,6 +14,11 @@ service FakeKindle {
     fn binned() -> Vec<str>
     /// Whether each send may make its folder.
     fn made() -> Vec<str>
+    /// What was converted into what, and what was removed from the Mac afterwards.
+    fn converted() -> Vec<str>
+    /// Which books got the cover and titles of the one they were made from.
+    fn alike() -> Vec<str>
+    fn tidied() -> Vec<str>
     /// Puts books outside documents, and tells which were moved where.
     fn put_outside(paths: Vec<str>)
     fn moves() -> Vec<str>
@@ -102,6 +107,8 @@ layer Device.Fake: Device, FakeKindle {
         else { .Done }
     }
     fn save(path: str, size: u64, to: str) -> bool {
+        // No book on this Kindle has the size of a converted one.
+        if size == 160 { return false }
         std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.saved = own(to); f.now = ""; f.polls = 0 })
         true
     }
@@ -202,11 +209,17 @@ layer Device.Fake: Device, FakeKindle {
         n
     }
     fn looking() -> bool { false }
+    fn made_from(from: str, to: str) { std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.alike.push("$from > $to") }) }
+    fn alike() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { out = f.alike.clone() })
+        out
+    }
     fn left() -> u32 { 0 }
     fn changes() -> u32 { 2 }
     fn has_cover(key: u64) -> bool { true }
     fn finish() {}
-    fn file_size(path: str) -> u64 { 100 }
+    fn file_size(path: str) -> u64 { if path.contains("Foundation") { 50 } else if path.starts_with("/repair/") { 160 } else { 100 } }
     fn deleted() -> Vec<Deleted> {
         let out: Vec<Deleted> = []
         std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| {
@@ -224,7 +237,27 @@ layer Device.Fake: Device, FakeKindle {
     fn fresh_name(folder: str, name: str) -> str { if folder == "/full" { "" } else { "$folder/$name" } }
     fn repair_place(name: str) -> str { "/repair/$name" }
     fn repair_ready(path: str) -> bool { !path.contains("broken") }
-    fn repair_done(name: str) {}
+    fn repair_done(name: str) { std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.tidied.push(own(name)) }) }
+    fn convert(from: str, to: str) -> bool {
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.converted.push("$from > $to"); f.polls = 0 })
+        true
+    }
+    fn converting() -> Converting {
+        let polls: u64 = 0
+        let last = ""
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.polls += 1; polls = f.polls; last = own(f.converted[f.converted.len() - 1]) })
+        if polls == 1 { .Busy } else if last.contains("locked") { .Failed { why: "It has copy protection, so it can’t be converted." } } else { .Done }
+    }
+    fn converted() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { out = f.converted.clone() })
+        out
+    }
+    fn tidied() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { out = f.tidied.clone() })
+        out
+    }
     fn binned() -> Vec<str> {
         let out: Vec<str> = []
         std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { out = f.binned.clone() })
@@ -332,10 +365,10 @@ test "notices the Kindle going and coming back, and keeps showing its books" {
         ticks(mut s, 3)
         assert !s.plugged && !s.usable() && s.shown.len() == 2 && FakeKindle.starts() == 1
         // Nothing that needs the Kindle can start.
-        pick(mut s, ["/m/One.epub"])
+        pick(mut s, ["/m/One.azw3"])
         act(mut s, .Select { path: "documents/Foundation - Isaac Asimov.pdf" })
         act(mut s, .AskDelete)
-        act(mut s, .Dropped { files: ["/m/One.epub"] })
+        act(mut s, .Dropped { files: ["/m/One.azw3"] })
         assert s.jobs.is_empty() && s.ask is .Nothing && s.notice is .Some(_)
         FakeKindle.unplug(false)
         act(mut s, .Tick)
@@ -368,7 +401,7 @@ test "fetches covers only when nothing else is going on" {
 test "sends each new book in turn, and lists it without reading the Kindle again" {
     provide { Device.Fake, ui.desktop.Host.Memory } {
         let s = ready()
-        pick(mut s, ["/m/One.epub", "/m/Dune - Frank Herbert.epub", "/m/Two.pdf"])
+        pick(mut s, ["/m/One.azw3", "/m/Foundation - Isaac Asimov.pdf", "/m/Two.pdf"])
         assert s.sending && s.jobs[0].state is .Copying { .. } && s.jobs[1].state is .Skipped { .. } && s.jobs[2].state is .Waiting
         act(mut s, .SendPoll)
         assert s.jobs[0].state is .Copying { sent } && sent == 40
@@ -377,9 +410,9 @@ test "sends each new book in turn, and lists it without reading the Kindle again
         assert s.jobs[0].state is .Checking
         assert drain(mut s)
         assert s.jobs[0].state is .Done && s.jobs[2].state is .Done
-        assert FakeKindle.sent() == ["/m/One.epub", "/m/Two.pdf"]
+        assert FakeKindle.sent() == ["/m/One.azw3", "/m/Two.pdf"]
         assert !s.reading && FakeKindle.starts() == 1 && s.shown.len() == 4 && send_title(s) == "2 books sent"
-        assert s.phase is .Ready { library } && find_book(library, "documents/Downloads/One.epub") is .Some(_)
+        assert s.phase is .Ready { library } && find_book(library, "documents/Downloads/One.azw3") is .Some(_)
         act(mut s, .CloseSending)
         assert s.jobs.is_empty()
     }
@@ -388,7 +421,7 @@ test "sends each new book in turn, and lists it without reading the Kindle again
 test "a duplicate, a name clash and a failure each say so, and the rest still go" {
     provide { Device.Fake, ui.desktop.Host.Memory } {
         let s = ready()
-        pick(mut s, ["/m/dup.epub", "/m/clash.epub", "/m/fail.epub", "/m/Good.epub"])
+        pick(mut s, ["/m/dup.azw3", "/m/clash.azw3", "/m/fail.azw3", "/m/Good.azw3"])
         assert drain(mut s)
         assert s.jobs[0].state is .Skipped { why } && why == "Already on your Kindle"
         assert s.jobs[1].state is .Failed { why: w1, .. } && w1.contains("different file with this name")
@@ -401,7 +434,7 @@ test "a duplicate, a name clash and a failure each say so, and the rest still go
 test "nothing is read again when nothing was sent" {
     provide { Device.Fake, ui.desktop.Host.Memory } {
         let s = ready()
-        pick(mut s, ["/m/dup.epub"])
+        pick(mut s, ["/m/dup.azw3"])
         assert drain(mut s) && !s.reading && FakeKindle.starts() == 1 && send_title(s) == "Nothing new to send"
     }
 }
@@ -409,7 +442,7 @@ test "nothing is read again when nothing was sent" {
 test "stopping finishes the current book and sends no more" {
     provide { Device.Fake, ui.desktop.Host.Memory } {
         let s = ready()
-        pick(mut s, ["/m/One.epub", "/m/Two.epub", "/m/Three.epub"])
+        pick(mut s, ["/m/One.azw3", "/m/Two.azw3", "/m/Three.azw3"])
         act(mut s, .StopSending)
         assert drain(mut s)
         assert s.jobs[0].state is .Done && s.jobs[1].state is .Skipped { .. } && s.jobs[2].state is .Skipped { .. }
@@ -420,13 +453,13 @@ test "stopping finishes the current book and sends no more" {
 test "while sending: no reading, no closing, and more books join the queue" {
     provide { Device.Fake, ui.desktop.Host.Memory } {
         let s = ready()
-        pick(mut s, ["/m/One.epub"])
+        pick(mut s, ["/m/One.azw3"])
         act(mut s, .Refresh)
         act(mut s, .CloseSending)
         act(mut s, .Select { path: "x" })
         act(mut s, .Escape)
         assert FakeKindle.starts() == 1 && s.sending && s.jobs.len() == 1
-        pick(mut s, ["/m/Two.epub"])
+        pick(mut s, ["/m/Two.azw3"])
         assert s.jobs.len() == 2 && drain(mut s) && FakeKindle.sent().len() == 2
     }
 }
@@ -435,7 +468,7 @@ test "books wait while the Kindle is busy, then go" {
     provide { Device.Fake, ui.desktop.Host.Memory } {
         let s = ready()
         FakeKindle.set_busy(true)
-        pick(mut s, ["/m/One.epub"])
+        pick(mut s, ["/m/One.azw3"])
         act(mut s, .SendPoll)
         assert s.sending && s.jobs[0].state is .Waiting && FakeKindle.sent().is_empty()
         FakeKindle.set_busy(false)
@@ -454,14 +487,14 @@ test "cancelling the file chooser changes nothing" {
 test "a failed copy can be tried again" {
     provide { Device.Fake, ui.desktop.Host.Memory } {
         let s = ready()
-        pick(mut s, ["/m/fail.epub", "/m/clash.epub"])
+        pick(mut s, ["/m/fail.azw3", "/m/clash.azw3"])
         assert drain(mut s) && s.jobs[0].state is .Failed { again, .. } && again && !s.fresh
         act(mut s, .Again { job: 1 })
         act(mut s, .Again { job: 9 })
         assert !s.sending
         act(mut s, .Again { job: 0 })
         assert s.sending && drain(mut s) && s.jobs[0].state is .Done
-        assert FakeKindle.sent() == ["/m/fail.epub", "/m/clash.epub", "/m/fail.epub"]
+        assert FakeKindle.sent() == ["/m/fail.azw3", "/m/clash.azw3", "/m/fail.azw3"]
     }
 }
 
@@ -469,11 +502,11 @@ test "dropped books go to the chosen folder" {
     provide { Device.Fake, ui.desktop.Host.Memory } {
         let s = ready()
         act(mut s, .Dest { folder: "A" })
-        act(mut s, .Dropped { files: ["/m/One.epub"] })
-        assert drain(mut s) && s.phase is .Ready { library } && find_book(library, "documents/A/One.epub") is .Some(_)
+        act(mut s, .Dropped { files: ["/m/One.azw3"] })
+        assert drain(mut s) && s.phase is .Ready { library } && find_book(library, "documents/A/One.azw3") is .Some(_)
         act(mut s, .Dest { folder: "" })
-        act(mut s, .Dropped { files: ["/m/Two.epub"] })
-        assert drain(mut s) && s.phase is .Ready { library: l } && find_book(l, "documents/Two.epub") is .Some(_)
+        act(mut s, .Dropped { files: ["/m/Two.azw3"] })
+        assert drain(mut s) && s.phase is .Ready { library: l } && find_book(l, "documents/Two.azw3") is .Some(_)
     }
 }
 
@@ -529,7 +562,7 @@ test "moves every book the Kindle doesn't show, once each" {
         act(mut s, .MoveAll)
         assert s.sending && s.moves() && s.ask is .Nothing && move_title(s) == "Moving 3 books"
         // Sending waits, and nothing else starts.
-        act(mut s, .Dropped { files: ["/m/One.epub"] })
+        act(mut s, .Dropped { files: ["/m/One.azw3"] })
         act(mut s, .AskMove)
         assert s.jobs.len() == 3 && s.notice is .Some(_) && s.ask is .Nothing
         assert drain(mut s)
@@ -611,7 +644,7 @@ test "cleans up identical copies, and keeps the one that was read" {
         act(mut s, .AskClean)
         act(mut s, .CleanAll)
         assert s.sending && s.cleans() && !s.moves() && send_title(s) == "Cleaning up 3 books"
-        act(mut s, .Dropped { files: ["/m/One.epub"] })
+        act(mut s, .Dropped { files: ["/m/One.azw3"] })
         act(mut s, .Choose { path: "documents/A/Cat.pdf" })
         assert s.jobs.len() == 3 && s.notice is .Some(_) && s.chosen() is .None
         assert drain(mut s)
@@ -819,7 +852,7 @@ test "books stay in place when the panel opens and closes" {
             // The sending panel does the same.
             let top = s.shown[first_in_view(shelf_rows(s), s.scroll) ?? 0]
             let at = on_screen(s, top)
-            act(mut s, .Dropped { files: ["/m/One.epub"] })
+            act(mut s, .Dropped { files: ["/m/One.azw3"] })
             if s.jump is .Some(to) { s.scroll = to; s.jump = .None }
             assert s.sending && on_screen(s, top) == at
         }
@@ -1150,7 +1183,7 @@ test "deletes several books, each with a copy, and stops when told" {
         act(mut s, .AskDelete)
         act(mut s, .Delete)
         // Dropped books don't join, and nothing else starts.
-        act(mut s, .Dropped { files: ["/m/New.epub"] })
+        act(mut s, .Dropped { files: ["/m/New.azw3"] })
         act(mut s, .AskMove)
         assert s.jobs.len() == 3 && s.ask is .Nothing && s.notice is .Some(n) && n.text.contains("deleted")
         act(mut s, .StopSending)
@@ -1258,6 +1291,70 @@ test "a repair that stops before the old one goes can be finished" {
         let sent = FakeKindle.sent().len()
         act(mut s, .Again { job: 0 })
         assert drain(mut s) && FakeKindle.sent().len() == sent
+    }
+}
+
+test "an EPUB is sent as an AZW3, and one that can't be converted isn't sent" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        pick(mut s, ["/m/One.epub", "/m/locked.epub", "/m/fail.epub", "/m/Two.pdf"])
+        assert s.sending && job_text(s.jobs[0]) == "Converting…" && send_title(s) == "Sending 4 books"
+        // A folder chosen while the first is converted still counts for it.
+        act(mut s, .Dest { folder: "A" })
+        assert drain(mut s) && s.jobs[0].state is .Done && job_text(s.jobs[0]) == "On your Kindle as AZW3, checked"
+        assert s.jobs[1].state is .Failed { why, again } && why.contains("copy protection") && !again
+        assert FakeKindle.sent() == ["/repair/One.azw3", "/repair/fail.azw3", "/m/Two.pdf"] && FakeKindle.tidied() == ["One.azw3", "locked.azw3", "fail.azw3"]
+        assert s.phase is .Ready { library } && find_book(library, "documents/A/One.azw3") is .Some(_)
+        // Trying again makes the same file again.
+        assert s.jobs[2].state is .Failed { again: more, .. } && more
+        act(mut s, .Again { job: 2 })
+        assert drain(mut s) && s.jobs[2].state is .Done && FakeKindle.converted().len() == 4 && FakeKindle.removed().is_empty()
+    }
+}
+
+test "EPUB books on the Kindle get a readable copy, and stay" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        FakeKindle.put_outside(["documents/T/Emma.epub", "documents/T/Emma.azw3", "documents/T/Ivanhoe.epub", "documents/T/Plain.pdf", "Old/Hidden.epub"])
+        let s = ready()
+        act(mut s, .Select { path: "documents/A/Dune - Frank Herbert.epub" })
+        assert s.phase is .Ready { library } && to_convert(s, library).len() == 1
+        act(mut s, .Convert)
+        assert s.sending && send_title(s) == "Converting 1 book" && job_text(s.jobs[0]).starts_with("Copying to this Mac") && drain(mut s)
+        assert FakeKindle.converted() == ["/repair/Dune - Frank Herbert.epub > /repair/Dune - Frank Herbert.azw3"] && send_title(s) == "1 book converted"
+        assert FakeKindle.tidied() == ["Dune - Frank Herbert.epub", "Dune - Frank Herbert.azw3"]
+        assert FakeKindle.alike() == ["documents/A/Dune - Frank Herbert.epub > documents/A/Dune - Frank Herbert.azw3"]
+        // The EPUB isn't offered again, and of the two the readable one is suggested to keep.
+        assert s.phase is .Ready { library: l } && find_book(l, "documents/A/Dune - Frank Herbert.epub") is .Some(old) && find_book(l, "documents/A/Dune - Frank Herbert.azw3") is .Some(made) && !convertible(l, old) && better(l.books[made], l.books[old]) && !better(l.books[old], l.books[made])
+        act(mut s, .CloseSending)
+        act(mut s, .StartMarking)
+        act(mut s, .MarkAll)
+        // Not the one with an AZW3 beside it, nor the one outside documents, nor other kinds.
+        assert s.phase is .Ready { library: m } && to_convert(s, m).len() == 1
+        act(mut s, .Convert)
+        assert drain(mut s) && FakeKindle.converted().len() == 2 && FakeKindle.removed().is_empty() && s.jobs.len() == 1 && s.jobs[0].name == "Ivanhoe.epub"
+    }
+}
+
+test "a book on the Kindle that can't be converted says why, and stays" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        FakeKindle.put_outside(["documents/T/locked.epub"])
+        let s = ready()
+        act(mut s, .Select { path: "documents/T/locked.epub" })
+        act(mut s, .Convert)
+        assert drain(mut s) && s.jobs[0].state is .Failed { why, .. } && why.contains("copy protection")
+        assert FakeKindle.sent().is_empty() && FakeKindle.removed().is_empty() && FakeKindle.tidied() == ["locked.epub", "locked.azw3"]
+    }
+}
+
+test "converting a book on the Kindle can be tried again" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        FakeKindle.put_outside(["documents/T/fail.epub"])
+        let s = ready()
+        act(mut s, .Select { path: "documents/T/fail.epub" })
+        act(mut s, .Convert)
+        assert drain(mut s) && s.jobs[0].state is .Failed { again, .. } && again
+        act(mut s, .Again { job: 0 })
+        assert drain(mut s) && s.jobs[0].state is .Done && FakeKindle.converted().len() == 2 && FakeKindle.removed().is_empty()
     }
 }
 

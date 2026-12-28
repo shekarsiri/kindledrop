@@ -438,6 +438,7 @@ fn draw_details(p: Look, s: State, l: Library, i: u64, mut v: ui.View<Msg>) {
         }
         if b.pending { say(mut v, "hidden", "Moving this book to ${shelf_name(shelf_of(b.goes))} stopped part way. Move it again to finish; nothing was lost.", 12.0, ui.FACE_REGULAR, p.mark) }
         else if b.outside { say(mut v, "hidden", if there { "The Kindle doesn’t show this copy, but it shows another copy that is in its documents folder." } else { "The Kindle doesn’t show this book, because it is outside its documents folder." }, 12.0, ui.FACE_REGULAR, if there { p.muted } else { p.mark }) }
+        else if convertible(l, i) { say(mut v, "hidden", "The Kindle doesn’t show EPUB books that come by USB. KindleDrop can make a copy that it shows.", 12.0, ui.FACE_REGULAR, p.mark) }
         v.col("file", ui.Box { gap: 4.0 }) { mut v =>
             say(mut v, "k", "File name", 12.0, ui.FACE_MEDIUM, p.dim)
             say(mut v, "v", b.name, 12.0, ui.FACE_REGULAR, p.muted)
@@ -447,6 +448,7 @@ fn draw_details(p: Look, s: State, l: Library, i: u64, mut v: ui.View<Msg>) {
     v.col("actions", ui.Box { gap: 8.0 }) { mut v =>
         if s.work is .Some(w) { draw_work(p, w, mut v) } else {
             if b.pending || (b.outside && !there) { button(p, mut v, "move", "folder", if b.pending { "Finish moving" } else { "Make readable on Kindle" }, .Main, free, .Fill, .MoveOne) }
+            if convertible(l, i) { button(p, mut v, "convert", "checkmark", "Make readable on Kindle", .Main, free, .Fill, .Convert) }
             button(p, mut v, "save", "square.and.arrow.down", "Save a copy to this Mac", .Plain, free, .Fill, .SaveCopy)
             button(p, mut v, "delete", "trash", "Delete from Kindle", .Risky, free, .Fill, .AskDelete)
         }
@@ -456,6 +458,10 @@ fn draw_details(p: Look, s: State, l: Library, i: u64, mut v: ui.View<Msg>) {
 fn job_text(j: Job) -> str {
     match j.state {
         .Waiting => "Waiting"
+        .Checking if j.convert && (j.step < 2 || !j.begun) => "Converting…"
+        .Copying { sent } if j.convert && j.step == 1 => "Converting…"
+        .Copying { sent } if j.convert && j.step == 2 => "Copying to your Kindle, ${percent(sent, j.size)}%"
+        .Done if j.convert => "On your Kindle as AZW3, checked"
         .Copying { sent } if j.kind is .Clean => "Comparing, ${percent(sent, j.size)}%"
         .Done if j.kind is .Clean => own(j.note)
         .Copying { sent } if j.kind is .Move => if sent * 2 < j.size { "Copying, ${percent(sent, j.size)}%" } else { "Comparing the copy, ${percent(sent, j.size)}%" }
@@ -544,10 +550,10 @@ fn listed(s: State) -> Vec<u64> {
 fn send_title(s: State) -> str {
     if s.cleans() { return clean_title(s) }
     if s.moves() { return move_title(s) }
-    if s.run() is .Delete | .Save | .Repair {
+    if s.run() is .Delete | .Save | .Repair | .Convert {
         let all = s.jobs.len()
         let done = s.count({ j => j is .Done })
-        let (doing, did) = match s.run() { .Delete => ("Deleting", "deleted"), .Save => ("Saving", "saved"), _ => ("Repairing", "repaired") }
+        let (doing, did) = match s.run() { .Delete => ("Deleting", "deleted"), .Save => ("Saving", "saved"), .Convert => ("Converting", "converted"), _ => ("Repairing", "repaired") }
         return if s.sending { "$doing ${books_text(all)}" } else if done == all { "${books_text(done)} $did" } else { "${count_text(done)} $did, ${count_text(all - done)} not" }
     }
     if s.sending {
@@ -823,7 +829,9 @@ fn draw_marked(p: Look, s: State, l: Library, mut v: ui.View<Msg>) {
     let free = s.usable() && idle(s) && !books.is_empty()
     v.col("actions", ui.Box { gap: 8.0 }) { mut v =>
         if s.work is .Some(w) { draw_work(p, w, mut v) } else {
-            button(p, mut v, "move", "folder", "Move to a folder…", .Main, free, .Fill, .AskFolder)
+            let epubs = to_convert(s, l).len()
+            if epubs > 0 { button(p, mut v, "convert", "checkmark", "Make ${count_text(epubs)} readable on Kindle", .Main, free, .Fill, .Convert) }
+            button(p, mut v, "move", "folder", "Move to a folder…", if epubs > 0 { .Plain } else { .Main }, free, .Fill, .AskFolder)
             button(p, mut v, "save", "square.and.arrow.down", if books.len() == 1 { "Save a copy to this Mac" } else { "Save copies to this Mac" }, .Plain, free, .Fill, .SaveMarked)
             button(p, mut v, "delete", "trash", "Delete from Kindle", .Risky, free, .Fill, .AskDelete)
         }

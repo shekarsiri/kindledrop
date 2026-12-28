@@ -85,8 +85,9 @@ fn dropped_files() -> Vec<str> needs { Mac } {
     out
 }
 
-pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.desktop.Host.Live, Kindle, Mac, Device.Live } {
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, ui.WindowHost, ui.desktop.Host.Live, Kindle, Mac, Device.Live } {
+        if kindledrop_blood.convert.asked() is .Some(code) { return code }
         let light = Mac.light() == 1
         let sh = open_window(light)
         if !sh.is_open() { return 2 }
