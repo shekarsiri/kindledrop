@@ -1,0 +1,1350 @@
+/// Runs the window's own `on_msg` against a pretend Kindle: no window and no device.
+namespace kindledrop_blood
+
+struct Fake { now: str = "", polls: u64 = 0, sent: Vec<str> = [], starts: u64 = 0, busy: bool = false, out: bool = false, locked: bool = false, extra: Vec<str> = [], deleted: Vec<str> = [], saved: str = "", looks: u64 = 0, outer: Vec<str> = [], moves: Vec<str> = [], traced: bool = false, traces: u64 = 0, blocked: u64 = 0, kept: Vec<str> = [], binned: Vec<str> = [], made: Vec<str> = [] }
+
+service FakeKindle {
+    fn sent() -> Vec<str>
+    fn starts() -> u64
+    fn set_busy(on: bool)
+    fn unplug(on: bool)
+    fn lock(on: bool)
+    fn removed() -> Vec<str>
+    /// Copies put in the Mac's Bin.
+    fn binned() -> Vec<str>
+    /// Whether each send may make its folder.
+    fn made() -> Vec<str>
+    /// Puts books outside documents, and tells which were moved where.
+    fn put_outside(paths: Vec<str>)
+    fn moves() -> Vec<str>
+    /// The next `n` searches for read copies are stopped.
+    fn block_tracing(n: u64)
+    fn traces() -> u64
+}
+
+/// Books in a folder named Read were opened, and those in Pen were written on, once that is looked up.
+fn fake_library(more: Vec<str>, gone: Vec<str>, traced: bool) -> Library {
+    let books: Vec<Book> = [
+        on_kindle("A/Dune - Frank Herbert.epub", 100, 1, 20261228, .None)
+        on_kindle("Foundation - Isaac Asimov.pdf", 50, 2, 20261228, .None)
+    ]
+    for m in more { books.push(Book.new(Found { path: own(m), size: 100, added: 3, read: if !traced { 0 } else if m.contains("/Pen/") { 2 } else if m.contains("/Read/") { 1 } else { 0 } }, .None, Inside {})) }
+    let left: Vec<Book> = []
+    for b in move books {
+        let twice = false
+        for x in left { if x.path == b.path { twice = true } }
+        if !gone.contains(b.path) && !twice { left.push(move b) }
+    }
+    Library.counted(Library { model: "Kindle Test", total: 2048, free: 1024, millis: 5, today: 20261228, books: left })
+}
+
+/// Each file's name says how sending it ends: "dup", "clash" or "fail" (once); any other succeeds.
+layer Device.Fake: Device, FakeKindle {
+    let state: std.sync.Shared<std.sync.Mutex<Fake>> = std.sync.Shared.new_mutex<Fake>(Fake {})
+
+    fn plugged() -> bool {
+        let yes = true
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { yes = !f.out })
+        yes
+    }
+    fn load() -> bool { false }
+    fn start() -> bool {
+        let ok = false
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { ok = !f.busy; if ok { f.starts += 1 } })
+        ok
+    }
+    fn poll() -> Reading {
+        let locked = false
+        let traced = false
+        let more: Vec<str> = []
+        let gone: Vec<str> = []
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { locked = f.locked; traced = f.traced; more = f.outer.clone(); for e in f.extra { more.push(own(e)) }; gone = f.deleted.clone() })
+        if locked { .Failed { why: "Unlock its screen" } } else { .Done { library: fake_library(more, gone, traced) } }
+    }
+    fn library() -> Library {
+        let more: Vec<str> = []
+        let gone: Vec<str> = []
+        let traced = false
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { traced = f.traced; more = f.outer.clone(); for e in f.extra { more.push(own(e)) }; gone = f.deleted.clone() })
+        fake_library(more, gone, traced)
+    }
+    fn send(path: str, folder: str, name: str, make: bool) -> bool {
+        let ok = false
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| {
+            ok = !f.busy
+            if ok {
+                f.now = own(path)
+                f.polls = 0
+                f.sent.push(own(path))
+                let bad = path.contains("dup") || path.contains("clash") || path.contains("fail")
+                let to = "$folder/${if name.is_empty() { file_name(path) } else { own(name) }}"
+                if !bad { f.deleted = [own(x) for x in f.deleted if x != to]; f.extra.push(own(to)) }
+                if make { f.made.push(to) }
+            }
+        })
+        ok
+    }
+    fn sending() -> Sending {
+        let now = ""
+        let polls: u64 = 0
+        let tries: u64 = 0
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| {
+            f.polls += 1
+            polls = f.polls
+            now = own(f.now)
+            for x in f.sent { if x == now { tries += 1 } }
+        })
+        if now.contains("dup") { .Duplicate }
+        else if now.contains("clash") { .NameTaken }
+        else if polls == 1 { .Copying { sent: 40 } }
+        else if now.contains("fail") && tries == 1 { .Failed { why: "Copying stopped part way.", again: true } }
+        else if polls == 2 { .Checking }
+        else { .Done }
+    }
+    fn save(path: str, size: u64, to: str) -> bool {
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.saved = own(to); f.now = ""; f.polls = 0 })
+        true
+    }
+    fn delete(path: str, size: u64, title: str, author: str) -> bool {
+        let ok = false
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { ok = !f.busy; if ok { f.saved = "/copy/${file_name(path)}"; f.now = own(path); f.polls = 0 } })
+        ok
+    }
+    fn working() -> Working {
+        let at = ""
+        let polls: u64 = 0
+        let stuck = false
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| {
+            f.polls += 1
+            polls = f.polls
+            at = own(f.saved)
+            stuck = f.now.contains("stuck")
+            if polls == 3 && !f.now.is_empty() && !stuck { f.deleted.push(own(f.now)); f.kept.push("${f.saved}\t${f.now}") }
+        })
+        if polls == 1 { .Copying { got: 10 } } else if polls == 2 { .Checking } else if stuck { .Failed { why: "The Kindle stopped answering." } } else { .Done { at } }
+    }
+    fn move_book(b: Book, folder: str, first: bool) -> bool {
+        let ok = false
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| {
+            ok = !f.busy
+            if ok { f.now = own(b.path); f.polls = 0; f.moves.push("${b.path} > $folder") }
+        })
+        ok
+    }
+    fn moving() -> Moving {
+        let now = ""
+        let polls: u64 = 0
+        let tries: u64 = 0
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| {
+            f.polls += 1
+            polls = f.polls
+            now = own(f.now)
+            for m in f.moves { if m.starts_with(now) { tries += 1 } }
+            if polls == 3 && !(now.contains("fail") && tries == 1) && !now.contains("secret") {
+                let last = own(f.moves[f.moves.len() - 1])
+                let folder = own(last[now.len() + 3..last.len()])
+                let to = "$folder/${file_name(now)}"
+                f.deleted = [own(x) for x in f.deleted if x != to]
+                f.deleted.push(own(now))
+                f.extra.push(to)
+            }
+        })
+        if polls < 3 { .Busy { got: polls * 80 } }
+        else if now.contains("secret") { .Stays { why: "Stays where it is: it has your reading place" } }
+        else if now.contains("fail") && tries == 1 { .Failed { why: "The Kindle stopped answering.", again: true } }
+        else { .Done }
+    }
+    fn clean(keep: str, size: u64, extras: Vec<str>, first: bool) -> bool {
+        let ok = false
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| {
+            ok = !f.busy
+            if ok { f.now = own(keep); f.polls = 0; f.moves.push("${if first { "first " } else { "" }}$keep < ${lines(extras)}") }
+        })
+        ok
+    }
+    /// A kept copy named "fail" fails once after its first extra copy is gone; one named "odd" has others that differ.
+    fn cleaning() -> Cleaning {
+        let out: Cleaning = .Busy { got: 100 }
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| {
+            f.polls += 1
+            if f.polls < 3 { return }
+            let last = own(f.moves[f.moves.len() - 1])
+            let at = find_at(last, " < ", 0) ?? 0u64
+            let tail = own(last[at + 3..last.len()])
+            let extras: Vec<str> = [own(x) for x in tail.split("\n")]
+            let tries: u64 = 0
+            for m in f.moves { if m.contains("${f.now} <") { tries += 1 } }
+            let fails = f.now.contains("fail") && tries == 1
+            if f.now.contains("odd") { out = .Done { removed: 0, differ: 1, read: 0 }; return }
+            let n: u64 = 0
+            for e in extras { if !fails || n == 0 { f.deleted.push(own(e)); n += 1 } }
+            out = if fails { .Failed { why: "The Kindle stopped answering.", again: true, removed: 1 } } else { .Done { removed: n, differ: 0, read: 0 } }
+        })
+        out
+    }
+    fn trace(paths: Vec<str>) -> bool {
+        let ok = false
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { ok = !f.busy; if ok { f.traces += 1; f.polls = 0 } })
+        ok
+    }
+    fn tracing() -> Tracing {
+        let out: Tracing = .Busy
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| {
+            f.polls += 1
+            if f.polls < 2 { return }
+            if f.blocked > 0 { f.blocked -= 1; out = if f.busy { .Aside } else { .Stopped } } else { f.traced = true; out = .Done }
+        })
+        out
+    }
+    fn look() -> u32 {
+        let n: u32 = 0
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.looks += 1; if f.looks == 1 { n = 2 } })
+        n
+    }
+    fn looking() -> bool { false }
+    fn left() -> u32 { 0 }
+    fn changes() -> u32 { 2 }
+    fn has_cover(key: u64) -> bool { true }
+    fn finish() {}
+    fn file_size(path: str) -> u64 { 100 }
+    fn deleted() -> Vec<Deleted> {
+        let out: Vec<Deleted> = []
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| {
+            for k in f.kept {
+                let parts = k.split("\t")
+                out.push(Deleted { file: own(parts[0]), path: own(parts[1]), book: Book.new(Found { path: if parts[1].is_empty() { own(parts[0]) } else { own(parts[1]) }, size: 100 }, .None, Inside {}), when: 1, day: 20261228, time: 1641 })
+            }
+        })
+        out
+    }
+    fn bin(file: str) -> bool {
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.binned.push(own(file)); f.kept = [own(k) for k in f.kept if !k.starts_with("$file\t")] })
+        !file.contains("fixed")
+    }
+    fn fresh_name(folder: str, name: str) -> str { if folder == "/full" { "" } else { "$folder/$name" } }
+    fn repair_place(name: str) -> str { "/repair/$name" }
+    fn repair_ready(path: str) -> bool { !path.contains("broken") }
+    fn repair_done(name: str) {}
+    fn binned() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { out = f.binned.clone() })
+        out
+    }
+    fn made() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { out = f.made.clone() })
+        out
+    }
+
+    fn sent() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { out = f.sent.clone() })
+        out
+    }
+    fn starts() -> u64 {
+        let n: u64 = 0
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { n = f.starts })
+        n
+    }
+    fn removed() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { out = f.deleted.clone() })
+        out
+    }
+    fn put_outside(paths: Vec<str>) { std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.outer = paths.clone() }) }
+    fn moves() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { out = f.moves.clone() })
+        out
+    }
+    fn block_tracing(n: u64) { std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.blocked = n }) }
+    fn traces() -> u64 {
+        let n: u64 = 0
+        std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { n = f.traces })
+        n
+    }
+    fn set_busy(on: bool) { std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.busy = on }) }
+    fn unplug(on: bool) { std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.out = on }) }
+    fn lock(on: bool) { std.sync.Shared.with_mutex<Fake, ()>(state, |mut f: Fake| { f.locked = on }) }
+}
+
+fn act(mut s: State, move msg: Msg) needs { Device, ui.desktop.Host } { let _ = on_msg(mut s, move msg, ui.Cmds.new<Msg>()) }
+
+fn ready() -> State needs { Device, ui.desktop.Host } {
+    let s = State {}
+    act(mut s, .Open)
+    act(mut s, .Poll)
+    s
+}
+
+fn pick(mut s: State, move files: Vec<str>) needs { Device, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl } {
+    ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(files))
+    act(mut s, .PickBooks)
+}
+
+/// Runs the queue to its end; false when it never ends.
+fn drain(mut s: State) -> bool needs { Device, ui.desktop.Host } {
+    for _i in 0..60 { if !s.sending { return true }; act(mut s, .SendPoll) }
+    false
+}
+
+test "loads, searches, filters and selects" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = State {}
+        act(mut s, .Open)
+        assert s.phase is .Loading && s.reading
+        act(mut s, .Poll)
+        assert s.shown == [1u64, 0] && s.shown_bytes == 150 && !s.reading
+        act(mut s, .Search { text: "herbert" })
+        assert s.shown == [0u64] && s.shown_bytes == 100
+        act(mut s, .Escape)
+        assert s.query == "" && s.shown.len() == 2
+        act(mut s, .Show { filter: .Format { name: "PDF" } })
+        assert s.shown == [1u64]
+        act(mut s, .Select { path: "x" })
+        assert s.selected == "x"
+        act(mut s, .Select { path: "x" })
+        assert s.selected == ""
+    }
+}
+
+fn ticks(mut s: State, n: u64) needs { Device, ui.desktop.Host } { for _i in 0..n { act(mut s, .Tick) } }
+
+test "a locked Kindle says so, and is read once it is unlocked" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        FakeKindle.lock(true)
+        let s = ready()
+        if s.phase is .Failed { why } { assert why == "Unlock its screen" } else { assert false }
+        assert !s.reading && FakeKindle.starts() == 1
+        FakeKindle.lock(false)
+        ticks(mut s, RETRY_TICKS)
+        assert s.reading && FakeKindle.starts() == 2
+        act(mut s, .Poll)
+        assert s.fresh && s.shown.len() == 2
+    }
+}
+
+test "notices the Kindle going and coming back, and keeps showing its books" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        assert s.plugged && s.usable()
+        FakeKindle.unplug(true)
+        ticks(mut s, 3)
+        assert !s.plugged && !s.usable() && s.shown.len() == 2 && FakeKindle.starts() == 1
+        // Nothing that needs the Kindle can start.
+        pick(mut s, ["/m/One.epub"])
+        act(mut s, .Select { path: "documents/Foundation - Isaac Asimov.pdf" })
+        act(mut s, .AskDelete)
+        act(mut s, .Dropped { files: ["/m/One.epub"] })
+        assert s.jobs.is_empty() && s.ask is .Nothing && s.notice is .Some(_)
+        FakeKindle.unplug(false)
+        act(mut s, .Tick)
+        assert s.reading && FakeKindle.starts() == 2
+    }
+}
+
+test "without a Kindle, asks for one" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        FakeKindle.unplug(true)
+        let s = State {}
+        act(mut s, .Open)
+        assert s.phase is .Failed { .. } && FakeKindle.starts() == 0
+    }
+}
+
+test "fetches covers only when nothing else is going on" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        // First which books were read, then the covers.
+        ticks(mut s, 2)
+        assert !s.traced && !s.looking
+        act(mut s, .Tick)
+        assert s.traced && s.looking
+        act(mut s, .Tick)
+        assert !s.looking && s.look_wait > 0
+    }
+}
+
+test "sends each new book in turn, and lists it without reading the Kindle again" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        pick(mut s, ["/m/One.epub", "/m/Dune - Frank Herbert.epub", "/m/Two.pdf"])
+        assert s.sending && s.jobs[0].state is .Copying { .. } && s.jobs[1].state is .Skipped { .. } && s.jobs[2].state is .Waiting
+        act(mut s, .SendPoll)
+        assert s.jobs[0].state is .Copying { sent } && sent == 40
+        assert s.progress().0 == 40 && s.progress().1 == 200
+        act(mut s, .SendPoll)
+        assert s.jobs[0].state is .Checking
+        assert drain(mut s)
+        assert s.jobs[0].state is .Done && s.jobs[2].state is .Done
+        assert FakeKindle.sent() == ["/m/One.epub", "/m/Two.pdf"]
+        assert !s.reading && FakeKindle.starts() == 1 && s.shown.len() == 4 && send_title(s) == "2 books sent"
+        assert s.phase is .Ready { library } && find_book(library, "documents/Downloads/One.epub") is .Some(_)
+        act(mut s, .CloseSending)
+        assert s.jobs.is_empty()
+    }
+}
+
+test "a duplicate, a name clash and a failure each say so, and the rest still go" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        pick(mut s, ["/m/dup.epub", "/m/clash.epub", "/m/fail.epub", "/m/Good.epub"])
+        assert drain(mut s)
+        assert s.jobs[0].state is .Skipped { why } && why == "Already on your Kindle"
+        assert s.jobs[1].state is .Failed { why: w1, .. } && w1.contains("different file with this name")
+        assert s.jobs[2].state is .Failed { why: w2, .. } && w2 == "Copying stopped part way."
+        assert s.jobs[3].state is .Done
+        assert send_title(s) == "1 sent, 2 not sent"
+    }
+}
+
+test "nothing is read again when nothing was sent" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        pick(mut s, ["/m/dup.epub"])
+        assert drain(mut s) && !s.reading && FakeKindle.starts() == 1 && send_title(s) == "Nothing new to send"
+    }
+}
+
+test "stopping finishes the current book and sends no more" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        pick(mut s, ["/m/One.epub", "/m/Two.epub", "/m/Three.epub"])
+        act(mut s, .StopSending)
+        assert drain(mut s)
+        assert s.jobs[0].state is .Done && s.jobs[1].state is .Skipped { .. } && s.jobs[2].state is .Skipped { .. }
+        assert FakeKindle.sent().len() == 1 && !s.stopping
+    }
+}
+
+test "while sending: no reading, no closing, and more books join the queue" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        pick(mut s, ["/m/One.epub"])
+        act(mut s, .Refresh)
+        act(mut s, .CloseSending)
+        act(mut s, .Select { path: "x" })
+        act(mut s, .Escape)
+        assert FakeKindle.starts() == 1 && s.sending && s.jobs.len() == 1
+        pick(mut s, ["/m/Two.epub"])
+        assert s.jobs.len() == 2 && drain(mut s) && FakeKindle.sent().len() == 2
+    }
+}
+
+test "books wait while the Kindle is busy, then go" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        FakeKindle.set_busy(true)
+        pick(mut s, ["/m/One.epub"])
+        act(mut s, .SendPoll)
+        assert s.sending && s.jobs[0].state is .Waiting && FakeKindle.sent().is_empty()
+        FakeKindle.set_busy(false)
+        assert drain(mut s) && s.jobs[0].state is .Done
+    }
+}
+
+test "cancelling the file chooser changes nothing" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        act(mut s, .PickBooks)
+        assert !s.sending && s.jobs.is_empty() && FakeKindle.sent().is_empty()
+    }
+}
+
+test "a failed copy can be tried again" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        pick(mut s, ["/m/fail.epub", "/m/clash.epub"])
+        assert drain(mut s) && s.jobs[0].state is .Failed { again, .. } && again && !s.fresh
+        act(mut s, .Again { job: 1 })
+        act(mut s, .Again { job: 9 })
+        assert !s.sending
+        act(mut s, .Again { job: 0 })
+        assert s.sending && drain(mut s) && s.jobs[0].state is .Done
+        assert FakeKindle.sent() == ["/m/fail.epub", "/m/clash.epub", "/m/fail.epub"]
+    }
+}
+
+test "dropped books go to the chosen folder" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        act(mut s, .Dest { folder: "A" })
+        act(mut s, .Dropped { files: ["/m/One.epub"] })
+        assert drain(mut s) && s.phase is .Ready { library } && find_book(library, "documents/A/One.epub") is .Some(_)
+        act(mut s, .Dest { folder: "" })
+        act(mut s, .Dropped { files: ["/m/Two.epub"] })
+        assert drain(mut s) && s.phase is .Ready { library: l } && find_book(l, "documents/Two.epub") is .Some(_)
+    }
+}
+
+test "deleting asks first, keeps a copy, and can be undone" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        let dune = "documents/A/Dune - Frank Herbert.epub"
+        act(mut s, .Delete)
+        act(mut s, .AskDelete)
+        assert s.ask is .Nothing && s.work is .None
+        act(mut s, .Select { path: own(dune) })
+        act(mut s, .Delete)
+        assert s.work is .None
+        act(mut s, .AskDelete)
+        // Arrow keys must not change which book the question is about.
+        act(mut s, .Move { by: .Right })
+        assert s.ask is .Delete { .. } && s.selected == dune
+        act(mut s, .Escape)
+        assert s.ask is .Nothing
+        act(mut s, .AskDelete)
+        act(mut s, .Delete)
+        assert s.work is .Some(_) && s.ask is .Nothing
+        // One job at a time.
+        act(mut s, .AskDelete)
+        assert s.ask is .Nothing
+        for _i in 0..5 { act(mut s, .WorkPoll) }
+        assert s.work is .None && FakeKindle.removed() == [own(dune)] && s.shown.len() == 1 && s.selected == ""
+        assert s.notice is .Some(n) && n.file == "/copy/Dune - Frank Herbert.epub" && n.path == dune && !n.bad
+        act(mut s, .PutBack)
+        assert s.jobs.len() == 1 && s.jobs[0].folder == "documents/A" && s.jobs[0].rename == "Dune - Frank Herbert.epub"
+        assert drain(mut s) && FakeKindle.sent() == ["/copy/Dune - Frank Herbert.epub"]
+    }
+}
+
+fn with_outside() -> State needs { Device, FakeKindle, ui.desktop.Host } {
+    FakeKindle.put_outside(["Kids/Fantasy/Cat.pdf", "Copy/Kids/Fantasy/Cat.pdf", "Top.epub", "Old/Dune - Frank Herbert.epub", "Kids/fail.pdf"])
+    let s = ready()
+    act(mut s, .Show { filter: .Outside })
+    s
+}
+
+test "moves every book the Kindle doesn't show, once each" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = with_outside()
+        assert s.shown.len() == 5 && s.phase is .Ready { library } && library.to_move.len() == 3 && library.move_bytes == 300
+        act(mut s, .MoveAll)
+        assert !s.sending
+        act(mut s, .AskMove)
+        act(mut s, .Escape)
+        act(mut s, .MoveAll)
+        assert !s.sending && FakeKindle.moves().is_empty()
+        act(mut s, .AskMove)
+        act(mut s, .MoveAll)
+        assert s.sending && s.moves() && s.ask is .Nothing && move_title(s) == "Moving 3 books"
+        // Sending waits, and nothing else starts.
+        act(mut s, .Dropped { files: ["/m/One.epub"] })
+        act(mut s, .AskMove)
+        assert s.jobs.len() == 3 && s.notice is .Some(_) && s.ask is .Nothing
+        assert drain(mut s)
+        assert FakeKindle.moves() == ["Kids/Fantasy/Cat.pdf > documents/Fantasy", "Top.epub > documents/Downloads", "Kids/fail.pdf > documents/Kids"]
+        assert move_title(s) == "2 moved, 1 not moved" && s.jobs[2].state is .Failed { again, .. } && again && !s.fresh
+        assert s.phase is .Ready { library: l } && l.outside == 3 && l.to_move.len() == 1 && find_book(l, "documents/Fantasy/Cat.pdf") is .Some(_)
+        act(mut s, .Again { job: 2 })
+        assert drain(mut s) && s.jobs[2].state is .Done && move_title(s) == "3 books moved"
+        assert s.phase is .Ready { library: m } && m.to_move.is_empty() && m.outside == 2
+    }
+}
+
+test "moves one book and keeps it selected" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = with_outside()
+        // A copy the Kindle already shows has nothing to gain.
+        act(mut s, .Select { path: "Old/Dune - Frank Herbert.epub" })
+        act(mut s, .MoveOne)
+        assert !s.sending
+        act(mut s, .Select { path: "Copy/Kids/Fantasy/Cat.pdf" })
+        act(mut s, .MoveOne)
+        assert drain(mut s) && FakeKindle.moves() == ["Copy/Kids/Fantasy/Cat.pdf > documents/Fantasy"] && s.selected == "documents/Fantasy/Cat.pdf" && s.picked() is .Some(_)
+        // Its twin outside is now an extra copy.
+        assert s.phase is .Ready { library } && library.to_move.len() == 2
+    }
+}
+
+test "an unplugged Kindle stops the move instead of failing every book" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        FakeKindle.put_outside(["Kids/fail.pdf", "Kids/B.pdf", "Kids/C.pdf"])
+        let s = ready()
+        act(mut s, .AskMove)
+        act(mut s, .MoveAll)
+        FakeKindle.unplug(true)
+        assert drain(mut s) && FakeKindle.moves().len() == 1 && s.jobs[0].state is .Failed { .. } && s.jobs[1].state is .Skipped { .. } && s.jobs[2].state is .Skipped { .. }
+    }
+}
+
+test "a move stops after two failures in a row, as when the Kindle locks" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        FakeKindle.put_outside(["K/A.pdf", "K/fail 1.pdf", "K/B.pdf", "K/fail 2.pdf", "K/fail 3.pdf", "K/C.pdf"])
+        let s = ready()
+        act(mut s, .AskMove)
+        act(mut s, .MoveAll)
+        assert drain(mut s) && s.plugged && move_title(s) == "2 moved, 4 not moved" && FakeKindle.moves().len() == 5
+        assert s.jobs[5].state is .Skipped { why } && why == "Not moved" && !s.stopping
+        // Starting again takes up what is left.
+        ticks(mut s, 1)
+        act(mut s, .Poll)
+        act(mut s, .AskMove)
+        act(mut s, .MoveAll)
+        assert drain(mut s) && s.count({ j => j is .Done }) == 4
+    }
+}
+
+fn with_copies(paths: Vec<str>) -> State needs { Device, FakeKindle, ui.desktop.Host } {
+    FakeKindle.put_outside(paths)
+    let s = ready()
+    act(mut s, .Show { filter: .Twice })
+    act(mut s, .AskClean)
+    // Not before it is known which copies were read.
+    assert s.ask is .Nothing && !s.sure()
+    ticks(mut s, 3)
+    assert s.traced
+    s
+}
+
+test "cleans up identical copies, and keeps the one that was read" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = with_copies(["documents/A/Cat.pdf", "Kids/Cat.pdf", "More/Cat.pdf", "documents/B/Dog.pdf", "documents/Pen/Dog.pdf", "documents/Read/Fox.pdf", "documents/Pen/Fox.pdf", "documents/A/odd.pdf", "Kids/odd.pdf"])
+        assert s.phase is .Ready { library } && library.extra == 4 && library.extra_bytes == 400 && library.groups.len() == 4
+        act(mut s, .CleanAll)
+        assert !s.sending
+        act(mut s, .AskClean)
+        act(mut s, .Move { by: .Right })
+        act(mut s, .Escape)
+        act(mut s, .CleanAll)
+        assert !s.sending && FakeKindle.moves().is_empty()
+        act(mut s, .AskClean)
+        act(mut s, .CleanAll)
+        assert s.sending && s.cleans() && !s.moves() && send_title(s) == "Cleaning up 3 books"
+        act(mut s, .Dropped { files: ["/m/One.epub"] })
+        act(mut s, .Choose { path: "documents/A/Cat.pdf" })
+        assert s.jobs.len() == 3 && s.notice is .Some(_) && s.chosen() is .None
+        assert drain(mut s)
+        assert FakeKindle.moves() == ["first documents/A/Cat.pdf < Kids/Cat.pdf\nMore/Cat.pdf", "documents/Pen/Dog.pdf < documents/B/Dog.pdf", "documents/A/odd.pdf < Kids/odd.pdf"]
+        assert job_text(s.jobs[0]) == "2 extra copies deleted" && job_text(s.jobs[1]) == "1 extra copy deleted" && job_text(s.jobs[2]) == "Not identical, so both copies stay"
+        assert send_title(s) == "3 extra copies deleted" && s.freed == 300 && listed(s).len() == 3
+        assert s.phase is .Ready { library: l } && find_book(l, "documents/Pen/Dog.pdf") is .Some(_) && find_book(l, "documents/Read/Fox.pdf") is .Some(_) && find_book(l, "Kids/Cat.pdf") is .None
+    }
+}
+
+test "a book the Kindle doesn't show is moved before its copies go" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = with_copies(["Kids/Set/Cat.pdf", "More/Cat.pdf", "Kids/fail.pdf", "More/fail.pdf"])
+        act(mut s, .AskClean)
+        act(mut s, .CleanAll)
+        assert s.jobs.len() == 4 && send_title(s) == "Cleaning up 2 books"
+        assert drain(mut s)
+        // The second book could not be moved, so none of its copies went.
+        assert FakeKindle.moves() == ["Kids/Set/Cat.pdf > documents/Set", "documents/Set/Cat.pdf < More/Cat.pdf", "Kids/fail.pdf > documents/Kids"]
+        assert s.jobs[3].state is .Skipped { why } && why.contains("isn’t in documents") && s.removed == 1
+    }
+}
+
+test "a clean-up that stops part way keeps its list right, and can go on" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = with_copies(["documents/A/fail.pdf", "Kids/fail.pdf", "More/fail.pdf"])
+        act(mut s, .AskClean)
+        act(mut s, .CleanAll)
+        assert drain(mut s) && s.jobs[0].state is .Failed { .. } && s.removed == 1 && !s.fresh
+        assert s.phase is .Ready { library } && library.extra == 1
+        act(mut s, .Again { job: 0 })
+        assert drain(mut s) && s.jobs[0].state is .Done && s.removed == 2
+        // A new run, maybe on a new connection, asks again what was read.
+        assert FakeKindle.moves()[1] == "first documents/A/fail.pdf < More/fail.pdf"
+        // Again with nothing left does nothing.
+        act(mut s, .CloseSending)
+        act(mut s, .AskClean)
+        assert s.ask is .Nothing
+    }
+}
+
+test "looking for read copies waits its turn, and gives up after three tries" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        FakeKindle.put_outside(["documents/A/Cat.pdf", "Kids/Cat.pdf"])
+        FakeKindle.block_tracing(9)
+        let s = ready()
+        ticks(mut s, 20)
+        assert FakeKindle.traces() == 3 && s.sure() && !s.traced && FakeKindle.starts() == 1
+        // A new read tries again, and stepping aside doesn't count as a try.
+        FakeKindle.block_tracing(0)
+        act(mut s, .Refresh)
+        act(mut s, .Poll)
+        assert !s.sure()
+        ticks(mut s, 8)
+        assert s.traced && FakeKindle.traces() == 4
+    }
+}
+
+test "chooses between versions: the read one is suggested, the others are saved and deleted" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = with_copies(["documents/A/Rebuild - Jonas Frey.epub", "documents/Read/Rebuild - Jonas Frey.azw3", "documents/A/Rebuild - Jonas Frey.pdf"])
+        assert s.phase is .Ready { library } && library.extra == 0 && library.groups.len() == 1 && !library.groups[0].same
+        act(mut s, .Choose { path: "documents/A/Rebuild - Jonas Frey.epub" })
+        assert s.chosen() is .Some(_) && s.keep == "documents/Read/Rebuild - Jonas Frey.azw3" && has_panel(s)
+        act(mut s, .KeepBoth)
+        act(mut s, .KeepOnly)
+        assert s.chosen() is .None && s.work is .None
+        act(mut s, .Choose { path: "documents/A/Rebuild - Jonas Frey.epub" })
+        act(mut s, .Keep { path: "nothing like it" })
+        act(mut s, .KeepOnly)
+        assert s.work is .None
+        act(mut s, .Keep { path: "documents/A/Rebuild - Jonas Frey.pdf" })
+        act(mut s, .KeepOnly)
+        assert s.sending && s.work is .None && send_title(s) == "Deleting 2 books" && drain(mut s)
+        assert FakeKindle.removed().len() == 2 && !FakeKindle.removed().contains("documents/A/Rebuild - Jonas Frey.pdf")
+        assert s.chosen() is .None && s.selected == "documents/A/Rebuild - Jonas Frey.pdf" && send_title(s) == "2 books deleted" && s.gone.len() == 2
+    }
+}
+
+test "when deleting one version fails, it stays, and so does the one to keep" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = with_copies(["documents/A/Rebuild - Jonas Frey.epub", "documents/A/Rebuild - Jonas Frey.azw3", "documents/stuck/Rebuild - Jonas Frey.pdf", "documents/B/Rebuild - Jonas Frey.kfx"])
+        act(mut s, .Choose { path: "documents/A/Rebuild - Jonas Frey.epub" })
+        act(mut s, .Keep { path: "documents/A/Rebuild - Jonas Frey.epub" })
+        act(mut s, .KeepOnly)
+        assert drain(mut s) && send_title(s) == "2 deleted, 1 not" && !s.fresh
+        // One that failed is still there, and so is the one to keep.
+        assert !FakeKindle.removed().contains("documents/A/Rebuild - Jonas Frey.epub") && !FakeKindle.removed().contains("documents/stuck/Rebuild - Jonas Frey.pdf")
+    }
+}
+
+test "series open and close, count each book once, and a search opens them" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        FakeKindle.put_outside(["documents/A/Cats - Book 1 - Tom.pdf", "Kids/Cats - Book 1 - Tom.pdf", "documents/A/Cats - Book 3 - Kit.pdf", "documents/A/Dogs - Book 2 - Rex.pdf"])
+        let s = ready()
+        act(mut s, .Show { filter: .Series })
+        assert s.sets.len() == 2 && s.shown.is_empty() && rows_of(s, sample(s), 900.0).len() == 2
+        act(mut s, .Move { by: .Right })
+        assert s.selected == ""
+        act(mut s, .ToggleSeries { name: "Cats" })
+        assert s.shown.len() == 2 && s.copies == [2u64, 1] && s.sets[0].open && !s.sets[1].open && rows_of(s, sample(s), 900.0).len() == 3
+        assert s.phase is .Ready { library } && library.sets[0].span() == "Missing: 2" && !library.books[s.shown[0]].outside
+        act(mut s, .Move { by: .Right })
+        assert s.selected == "documents/A/Cats - Book 1 - Tom.pdf"
+        act(mut s, .OpenAll { on: true })
+        assert s.shown.len() == 3
+        act(mut s, .OpenAll { on: false })
+        assert s.shown.is_empty()
+        act(mut s, .Search { text: "rex" })
+        assert s.sets.len() == 1 && s.sets[0].open && s.shown.len() == 1
+        act(mut s, .Search { text: "" })
+        act(mut s, .Layout { list: true })
+        act(mut s, .ToggleSeries { name: "Cats" })
+        // Two series, the two books of the open one, and the place of its missing one.
+        let rows = rows_of(s, sample(s), 900.0)
+        assert rows.len() == 5 && rows[2].kind is .Gap { number } && number == 2
+        act(mut s, .ToggleSeries { name: "Cats" })
+        assert s.shown.is_empty() && s.sets.len() == 2
+    }
+}
+
+fn sample(s: State) -> Library { if s.phase is .Ready { library } { Library.counted(Library { model: "", total: 1, free: 1, millis: 1, today: 1, books: library.books.clone() }) } else { fake_library([], [], false) } }
+
+test "a long move lists what matters now" {
+    let s = kindledrop_blood.preview.sample_state("grid")
+    s.jobs = [Job { path: "$i", name: "$i", title: "$i", size: 1, kind: .Move, folder: "documents/Kids", state: if i < 40 { .Done } else if i == 40 { .Copying { sent: 1 } } else { .Waiting } } for i in 0u64..144]
+    s.jobs[3].state = .Failed { why: "x", again: true }
+    s.sending = true
+    let some = listed(s)
+    assert some.len() == 24 && some[0..4].to_vec() == [3u64, 38, 39, 40] && some[23] == 60
+}
+
+test "saves a copy where the user says" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = ready()
+        act(mut s, .Select { path: "documents/Foundation - Isaac Asimov.pdf" })
+        act(mut s, .SaveCopy)
+        assert s.work is .None
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/m/Mine.pdf"))
+        act(mut s, .SaveCopy)
+        for _i in 0..5 { act(mut s, .WorkPoll) }
+        assert s.notice is .Some(n) && n.file == "/m/Mine.pdf" && n.path == "" && FakeKindle.removed().is_empty() && s.shown.len() == 2
+    }
+}
+
+test "arrow keys move through covers and keep the column" {
+    let s = kindledrop_blood.preview.sample_state("grid")
+    s.view = ui.Size { w: 1000.0, h: 600.0 }
+    // The panel narrows the shelf once a book is picked: three covers fit beside it.
+    assert step(s, .Down) is .Some(first) && first == s.shown[0]
+    if s.phase is .Ready { library } { s.selected = own(library.books[s.shown[1]].path) }
+    let across = columns_in(shelf_w(s))
+    assert step(s, .Right) is .Some(r) && r == s.shown[2]
+    assert step(s, .Left) is .Some(l) && l == s.shown[0]
+    assert step(s, .Up) is .None
+    assert step(s, .Down) is .Some(d) && d != s.shown[1]
+    assert across >= 2
+    s.list = true
+    assert step(s, .Down) is .Some(n) && n == s.shown[2]
+    if s.phase is .Ready { library } { s.selected = own(library.books[s.shown[s.shown.len() - 1]].path) }
+    assert step(s, .Down) is .None
+    // The last book of the list is below the window until it scrolls there.
+    assert reveal(s) is .Some(to) && to > 0.0
+}
+
+fn long_shelf() -> State {
+    let s = kindledrop_blood.preview.sample_state("grid")
+    s.view = ui.Size { w: 1280.0, h: 820.0 }
+    let books: Vec<Book> = [on_kindle("B/$i - Someone.epub", 100 + i, 100000 - i, 20261228 - (i / 50).to_u32() % 20, .None) for i in 0u64..700]
+    s.phase = .Ready { library: Library.counted(Library { model: "T", total: 1, free: 1, millis: 1, today: 20261228, books }) }
+    show(mut s)
+    s
+}
+
+fn shelf_rows(s: State) -> Vec<Row> { if s.phase is .Ready { library } { rows_of(s, library, shelf_w(s)) } else { [] } }
+
+/// How far from the top of the visible part a book's row is.
+fn on_screen(s: State, i: u64) -> f32 {
+    let .Ready { library } = s.phase else { return -1.0 }
+    let rows = rows_of(s, library, shelf_w(s))
+    for k in 0..s.shown.len() { if s.shown[k] == i && y_of(s, rows, k) is .Some(y) { return y - s.scroll } }
+    -1.0
+}
+
+test "books stay in place when the panel opens and closes" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        for list in [false, true] {
+            let s = long_shelf()
+            s.plugged = true
+            s.list = list
+            s.scroll = 9000.0
+            let rows = shelf_rows(s)
+            // A book in the row below the top one in view.
+            let i = s.shown[(first_in_view(rows, s.scroll) ?? 0) + 8]
+            let y = on_screen(s, i)
+            assert y > 0.0 && y < shelf_h(s)
+            let path = if s.phase is .Ready { library } { own(library.books[i].path) } else { "" }
+            act(mut s, .Select { path: own(path) })
+            if s.jump is .Some(to) { s.scroll = to; s.jump = .None }
+            assert s.selected == path && on_screen(s, i) == y
+            // Closing it keeps the top of the shelf in place, so the book is still in view.
+            act(mut s, .Escape)
+            if s.jump is .Some(to) { s.scroll = to; s.jump = .None }
+            assert s.selected == "" && on_screen(s, i) > -CARDS_H && on_screen(s, i) < shelf_h(s)
+            // The sending panel does the same.
+            let top = s.shown[first_in_view(shelf_rows(s), s.scroll) ?? 0]
+            let at = on_screen(s, top)
+            act(mut s, .Dropped { files: ["/m/One.epub"] })
+            if s.jump is .Some(to) { s.scroll = to; s.jump = .None }
+            assert s.sending && on_screen(s, top) == at
+        }
+    }
+}
+
+test "arrow keys always bring the whole row into view" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        for list in [false, true] {
+            let s = long_shelf()
+            s.list = list
+            // The height the shelf really has, below the list's column names.
+            let w = ui.Scene.open<Msg>(4096u64, WINDOW_W, WINDOW_H)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            s.shelf = if w.slab.shown.find(shelf_id()) is .Some(row) { w.slab.shown.presented[row].h } else { 0.0 }
+            assert s.shelf > 500.0 && s.shelf < 720.0
+            let steps: Vec<Step> = []
+            for _i in 0..60 { steps.push(.Down) }
+            for _i in 0..60 { steps.push(.Up) }
+            for by in steps {
+                act(mut s, .Move { by })
+                if s.jump is .Some(to) { s.scroll = to; s.jump = .None }
+                let .Some(i) = s.picked() else { assert false; return }
+                let y = on_screen(s, i)
+                assert y > -0.01 && y + (if list { LINE_H } else { CARDS_H }) < s.shelf + 0.01
+            }
+        }
+    }
+}
+
+test "only rows near the visible part are drawn, with the full height kept" {
+    let s = kindledrop_blood.preview.sample_state("grid")
+    let books: Vec<Book> = [on_kindle("B/$i - Someone.epub", 100 + i, 100000 - i, 20261228, .None) for i in 0u64..3000]
+    s.phase = .Ready { library: Library.counted(Library { model: "T", total: 1, free: 1, millis: 1, today: 20261228, books }) }
+    s.list = true
+    show(mut s)
+    s.scroll = 50000.0
+    let w = ui.Scene.open<Msg>(4096u64, WINDOW_W, WINDOW_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let books_id = shelf_id()
+    assert w.slab.shown.find(books_id.index(1050)) is .Some(_) && w.slab.shown.find(books_id.index(2)) is .None && w.slab.shown.find(books_id.index(2900)) is .None
+    let tall: f32 = 0.0
+    for name in ["above", "below"] { if w.slab.shown.find(books_id.child(name)) is .Some(row) { tall += w.slab.shown.presented[row].h } }
+    let drawn: u64 = 0
+    for i in 0u64..3000 { if w.slab.shown.find(books_id.index(i)) is .Some(_) { drawn += 1 } }
+    assert drawn < 60 && tall + drawn.to_f32() * 48.0 == 3000.0 * 48.0
+}
+
+test "the search shortcut points at the search box that is drawn" {
+    let s = kindledrop_blood.preview.sample_state("library")
+    let w = ui.Scene.open<Msg>(4096u64, WINDOW_W, WINDOW_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.slab.shown.find(search_box()) is .Some(_)
+}
+
+test "a series keeps its own order, and offers no sort choice" {
+    let s = kindledrop_blood.preview.sample_state("library")
+    s.filter = .Series
+    s.open = ["Jasper Quill"]
+    for x in [Sort.Newest, Sort.Largest, Sort.Title] {
+        s.sort = x
+        show(mut s)
+        if s.phase is .Ready { library } { assert [library.books[i].number for i in s.shown] == [63u32, 68, 71] && s.copies == [1u64, 2, 1] } else { assert false }
+    }
+    let w = ui.Scene.open<Msg>(4096u64, WINDOW_W, WINDOW_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let tools = ui.key("all").child("root").child("main").child("tools")
+    assert w.slab.shown.find(tools.child("sort")) is .None && w.slab.shown.find(search_box()) is .Some(_)
+}
+
+test "clicks on series, copies and versions" {
+    let root = ui.key("all").child("root")
+    let main = root.child("main")
+    let a = Clicked { s: kindledrop_blood.preview.sample_state("series") }
+    let _ = click(mut a, main.child("tools").child("open"), 20.0)
+    assert a.got == [Msg.OpenAll { on: true }]
+    let b = Clicked { s: kindledrop_blood.preview.sample_state("twice") }
+    let _ = click(mut b, main.child("offer").child("clean"), 20.0)
+    assert b.got == [Msg.AskClean]
+    // Not while it is unknown which copies were read.
+    let early = Clicked { s: kindledrop_blood.preview.sample_state("twice") }
+    early.s.traced = false
+    let _ = click(mut early, main.child("offer").child("clean"), 20.0)
+    assert early.got.is_empty()
+    let card = ui.key("all").child("confirm").child("card").child("choices")
+    let c = Clicked { s: kindledrop_blood.preview.sample_state("ask-clean") }
+    let _ = click(mut c, card.child("keep"), 10.0)
+    let _ = click(mut c, card.child("clean"), 10.0)
+    assert c.got == [Msg.KeepIt, .CleanAll]
+    let actions = root.child("panel").child("actions")
+    let d = Clicked { s: kindledrop_blood.preview.sample_state("choose") }
+    let _ = click(mut d, actions.child("keep"), 20.0)
+    let _ = click(mut d, actions.child("both"), 20.0)
+    assert d.got == [Msg.KeepOnly, .KeepBoth]
+}
+
+struct Clicked { s: State, got: Vec<Msg> = [] }
+
+fn draw_clicked(c: Clicked, mut v: ui.View<Msg>) { draw(c.s, mut v) }
+fn note_click(mut c: Clicked, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { c.got.push(move msg); move cmds }
+
+/// Draws `c`, clicks `id` that far from its left edge, and says what has focus afterwards.
+fn click(mut c: Clicked, id: ui.Id, from_left: f32) -> ui.Id {
+    let w = ui.Scene.open<Msg>(4096u64, WINDOW_W, WINDOW_H)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, draw_clicked)
+    let .Some(row) = w.slab.shown.find(id) else { return ui.Id.none() }
+    let at = w.slab.shown.presented[row]
+    let x = at.x + from_left
+    let y = at.y + at.h / 2.0
+    w.input_with(mut c, ui.Input.Down { x, y }, draw_clicked, note_click)
+    w.input_with(mut c, ui.Input.Up { x, y }, draw_clicked, note_click)
+    w.focused()
+}
+
+test "clicks on the drawn window reach the right things" {
+    let main = ui.key("all").child("root").child("main")
+    let side = ui.key("all").child("root").child("side")
+    // The icon and the shortcut hint lie over the search box and must not block it.
+    for from_left in [15.0f32, 200.0, 480.0] {
+        let c = Clicked { s: kindledrop_blood.preview.sample_state("grid") }
+        assert click(mut c, search_box(), from_left) == search_box()
+    }
+    let found = Clicked { s: kindledrop_blood.preview.sample_state("list") }
+    let _ = click(mut found, main.child("tools").child("find").child("end").child("clear"), 12.0)
+    assert found.got == [Msg.Search { text: "" }]
+    let c = Clicked { s: kindledrop_blood.preview.sample_state("grid") }
+    let _ = click(mut c, main.child("head").child("send"), 20.0)
+    let _ = click(mut c, side.child("nav").child("formats").child("EPUB"), 60.0)
+    let _ = click(mut c, side.child("foot"), 60.0)
+    assert c.got == [Msg.PickBooks, Msg.Show { filter: .Format { name: "EPUB" } }, Msg.Refresh]
+    let menu = Clicked { s: kindledrop_blood.preview.sample_state("sort") }
+    let _ = click(mut menu, main.child("tools").child("sort").child("menu").index(3), 30.0)
+    assert menu.got == [Msg.Order { sort: .Largest }]
+}
+
+test "the buttons that move books" {
+    let main = ui.key("all").child("root").child("main")
+    let c = Clicked { s: kindledrop_blood.preview.sample_state("outside") }
+    let _ = click(mut c, main.child("offer").child("move"), 20.0)
+    let d = Clicked { s: kindledrop_blood.preview.sample_state("one-move") }
+    let _ = click(mut d, ui.key("all").child("root").child("panel").child("actions").child("move"), 20.0)
+    let e = Clicked { s: kindledrop_blood.preview.sample_state("ask-move") }
+    let card = ui.key("all").child("confirm").child("card").child("choices")
+    let _ = click(mut e, card.child("keep"), 10.0)
+    let _ = click(mut e, card.child("move"), 10.0)
+    assert c.got == [Msg.AskMove] && d.got == [Msg.MoveOne] && e.got == [Msg.KeepIt, Msg.MoveAll]
+}
+
+test "while asking about a delete, only its two buttons and the background take clicks" {
+    let all = ui.key("all")
+    let card = all.child("confirm").child("card").child("choices")
+    let c = Clicked { s: kindledrop_blood.preview.sample_state("confirm") }
+    let _ = click(mut c, all.child("root").child("main").child("head").child("send"), 20.0)
+    let _ = click(mut c, all.child("root").child("side").child("foot"), 60.0)
+    assert c.got.is_empty()
+    let _ = click(mut c, card.child("keep"), 20.0)
+    let _ = click(mut c, card.child("delete"), 20.0)
+    assert c.got == [Msg.KeepIt, Msg.Delete]
+    let n = Clicked { s: kindledrop_blood.preview.sample_state("unplugged") }
+    n.s.plugged = true
+    let _ = click(mut n, all.child("notice").child("card").child("back"), 10.0)
+    let _ = click(mut n, all.child("root").child("side").child("nav").child("top").child("series"), 40.0)
+    assert n.got == [Msg.PutBack, Msg.Show { filter: .Series }]
+    let d = Clicked { s: kindledrop_blood.preview.sample_state("twice") }
+    let _ = click(mut d, all.child("root").child("panel").child("actions").child("delete"), 40.0)
+    assert d.got == [Msg.AskDelete]
+}
+
+fn marks(which: Vec<str>) -> State needs { Device, FakeKindle, ui.desktop.Host } {
+    FakeKindle.put_outside(["documents/A/One.epub", "documents/A/Two.epub", "documents/Read/Three.epub", "documents/B/C/Four.epub", "Kids/Read/Five.epub", "documents/B/fail.epub", "documents/A/secret.epub"])
+    let s = ready()
+    ticks(mut s, 4)
+    act(mut s, .Order { sort: .Title })
+    act(mut s, .StartMarking)
+    for x in which { act(mut s, .Select { path: own(x) }) }
+    s
+}
+
+test "marking: clicks turn books on and off, and Shift marks all in between" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = marks([])
+        let order: Vec<str> = if s.phase is .Ready { library } { [own(library.books[i].path) for i in s.shown] } else { [] }
+        assert s.marking && s.marked.is_empty() && has_panel(s) && order.len() == 9
+        act(mut s, .Select { path: own(order[1]) })
+        act(mut s, .Select { path: own(order[4]) })
+        act(mut s, .Select { path: own(order[1]) })
+        assert s.marked == [own(order[4])] && s.selected == ""
+        s.keys = 2
+        act(mut s, .Select { path: own(order[6]) })
+        // The range starts at the last book clicked, which was the second.
+        assert s.marked.len() == 6 && !s.marked.contains(order[0]) && !s.marked.contains(order[7])
+        s.keys = 0
+        act(mut s, .MarkAll)
+        assert s.marked.len() == 9 && all_marked(s)
+        act(mut s, .MarkAll)
+        assert s.marked.is_empty()
+        act(mut s, .StopMarking)
+        assert !s.marking && !has_panel(s)
+    }
+}
+
+test "marking starts with Command or Shift, takes the selected book along, and ends with Escape" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = marks([])
+        act(mut s, .StopMarking)
+        act(mut s, .Select { path: "documents/A/One.epub" })
+        s.keys = 1
+        act(mut s, .Select { path: "documents/A/Two.epub" })
+        assert s.marking && s.marked == ["documents/A/One.epub", "documents/A/Two.epub"] && s.selected == ""
+        s.keys = 0
+        // What a search hides stays marked, and the window says so.
+        act(mut s, .Search { text: "two" })
+        assert s.marked.len() == 2 && s.unseen() == 1 && s.phase is .Ready { library } && subtitle(s, library) == "2 books selected, 1 of them not on this page"
+        act(mut s, .MarkAll)
+        assert s.marked == ["documents/A/One.epub"]
+        act(mut s, .Move { by: .Right })
+        assert s.selected == ""
+        act(mut s, .Escape)
+        assert s.query == "" && s.marking
+        act(mut s, .Escape)
+        assert !s.marking && s.marked.is_empty()
+        // Pages with a layout of their own have no marking.
+        s.keys = 1
+        act(mut s, .Show { filter: .Twice })
+        act(mut s, .Select { path: "documents/A/One.epub" })
+        act(mut s, .MarkAll)
+        assert !s.marking && s.selected == "documents/A/One.epub"
+    }
+}
+
+test "moves the marked books to a folder; read ones stay, and so do those already there" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = marks(["documents/A/One.epub", "documents/Read/Three.epub", "documents/B/C/Four.epub", "Kids/Read/Five.epub"])
+        act(mut s, .MoveThem)
+        assert !s.sending
+        act(mut s, .AskFolder)
+        assert s.ask is .Folder { paths } && paths.len() == 4 && s.target() is .None
+        act(mut s, .MoveThem)
+        assert !s.sending
+        act(mut s, .ToFolder { folder: "A" })
+        // What is asked about can't change behind the question.
+        act(mut s, .MarkAll)
+        assert s.phase is .Ready { library } && can_go(library, s.marked, "A") == ["documents/B/C/Four.epub", "Kids/Read/Five.epub"] && can_go(library, s.marked, "a").len() == 2
+        act(mut s, .MoveThem)
+        assert s.sending && !s.marking && s.ask is .Nothing && send_title(s) == "Moving 2 books"
+        assert drain(mut s) && FakeKindle.moves() == ["documents/B/C/Four.epub > documents/A", "Kids/Read/Five.epub > documents/A"]
+        assert s.phase is .Ready { library: l } && find_book(l, "documents/A/Four.epub") is .Some(_) && find_book(l, "documents/B/C/Four.epub") is .None && find_book(l, "documents/Read/Three.epub") is .Some(_)
+        assert job_text(s.jobs[0]) == "Moved to A"
+    }
+}
+
+test "a new folder, a wrong name for one, and no folder at all" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = marks(["documents/A/One.epub"])
+        act(mut s, .AskFolder)
+        act(mut s, .NewFolder)
+        act(mut s, .NameFolder { text: "a/b" })
+        assert s.target() is .None
+        act(mut s, .MoveThem)
+        assert !s.sending
+        act(mut s, .NameFolder { text: " To read " })
+        assert s.target() is .Some(x) && x == "To read"
+        // Escape first goes back to the folders.
+        act(mut s, .Escape)
+        assert s.ask is .Folder { .. } && !s.naming && s.target() is .None
+        act(mut s, .NewFolder)
+        act(mut s, .MoveThem)
+        assert drain(mut s) && FakeKindle.moves() == ["documents/A/One.epub > documents/To read"]
+        act(mut s, .CloseSending)
+        act(mut s, .StartMarking)
+        act(mut s, .Select { path: "documents/To read/One.epub" })
+        act(mut s, .AskFolder)
+        act(mut s, .ToFolder { folder: "" })
+        act(mut s, .MoveThem)
+        assert drain(mut s) && s.phase is .Ready { library } && find_book(library, "documents/One.epub") is .Some(_) && job_text(s.jobs[0]) == "Moved out of its folder"
+    }
+}
+
+test "a book found read only now stays, and a failed move can be tried again" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = marks(["documents/A/secret.epub", "documents/B/fail.epub", "documents/A/One.epub"])
+        act(mut s, .AskFolder)
+        act(mut s, .ToFolder { folder: "New" })
+        act(mut s, .MoveThem)
+        assert drain(mut s) && s.jobs[0].state is .Skipped { why } && why.contains("reading place") && s.jobs[1].state is .Failed { again, .. } && again && s.jobs[2].state is .Done && !s.fresh
+        assert send_title(s) == "1 moved, 2 not moved"
+        act(mut s, .Again { job: 1 })
+        assert drain(mut s) && s.jobs[1].state is .Done
+    }
+}
+
+test "moving and deleting several wait until it is known what was read" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        FakeKindle.put_outside(["documents/A/One.epub", "documents/A/Two.epub"])
+        let s = ready()
+        act(mut s, .MarkAll)
+        assert s.marking && s.marked.len() == 4 && !s.sure()
+        act(mut s, .AskFolder)
+        act(mut s, .ToFolder { folder: "New" })
+        act(mut s, .MoveThem)
+        assert !s.sending && s.ask is .Folder { .. }
+        act(mut s, .KeepIt)
+        act(mut s, .AskDelete)
+        act(mut s, .Delete)
+        assert !s.sending && s.ask is .Delete { .. }
+        ticks(mut s, 4)
+        assert s.sure()
+        act(mut s, .Delete)
+        assert s.sending && send_title(s) == "Deleting 4 books"
+    }
+}
+
+test "deletes several books, each with a copy, and stops when told" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = marks(["documents/A/One.epub", "documents/A/Two.epub", "documents/Read/Three.epub"])
+        act(mut s, .Delete)
+        act(mut s, .AskDelete)
+        assert s.ask is .Delete { paths } && paths.len() == 3
+        act(mut s, .KeepIt)
+        act(mut s, .Delete)
+        assert !s.sending && s.marked.len() == 3
+        act(mut s, .AskDelete)
+        act(mut s, .Delete)
+        // Dropped books don't join, and nothing else starts.
+        act(mut s, .Dropped { files: ["/m/New.epub"] })
+        act(mut s, .AskMove)
+        assert s.jobs.len() == 3 && s.ask is .Nothing && s.notice is .Some(n) && n.text.contains("deleted")
+        act(mut s, .StopSending)
+        assert drain(mut s) && FakeKindle.removed() == ["documents/A/One.epub"] && send_title(s) == "1 deleted, 2 not"
+        assert s.jobs[1].state is .Skipped { why } && why == "Not deleted" && s.gone.len() == 1
+        // One marked book is deleted with the usual word at the bottom.
+        act(mut s, .CloseSending)
+        act(mut s, .StartMarking)
+        act(mut s, .Select { path: "documents/A/Two.epub" })
+        act(mut s, .AskDelete)
+        act(mut s, .Delete)
+        assert s.work is .Some(_) && !s.marking
+    }
+}
+
+test "saves several copies to a folder, and says so when it can't" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = marks(["documents/A/One.epub", "documents/A/Two.epub"])
+        act(mut s, .SaveMarked)
+        assert !s.sending && s.marking
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/m/Books"]))
+        act(mut s, .SaveMarked)
+        assert drain(mut s) && send_title(s) == "2 books saved" && job_text(s.jobs[0]) == "Saved as One.epub" && FakeKindle.removed().is_empty() && s.fresh
+        assert s.notice is .Some(n) && n.text == "2 books saved on this Mac." && n.file == "/m/Books/Two.epub"
+        act(mut s, .CloseSending)
+        act(mut s, .StartMarking)
+        act(mut s, .Select { path: "documents/A/One.epub" })
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/full"]))
+        act(mut s, .SaveMarked)
+        assert drain(mut s) && s.jobs[0].state is .Failed { .. }
+    }
+}
+
+test "deleted books go back where they were, and only then leave the page" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = marks(["documents/B/C/Four.epub", "documents/A/One.epub", "documents/A/Two.epub"])
+        act(mut s, .AskDelete)
+        act(mut s, .Delete)
+        assert drain(mut s) && s.gone.len() == 3
+        act(mut s, .CloseSending)
+        act(mut s, .Show { filter: .Deleted })
+        assert s.phase is .Ready { library } && rows_of(s, library, 900.0).len() == 5 && subtitle(s, library) == "3 books, 300 B on this Mac. They are no longer on your Kindle."
+        act(mut s, .BringBack { file: "/copy/Four.epub" })
+        assert s.sending && s.gone.len() == 3
+        assert drain(mut s) && s.gone.len() == 2 && FakeKindle.binned() == ["/copy/Four.epub"] && FakeKindle.made() == ["documents/B/C/Four.epub"]
+        assert s.phase is .Ready { library: l } && find_book(l, "documents/B/C/Four.epub") is .Some(_)
+        // The bin takes only the copy.
+        act(mut s, .CloseSending)
+        act(mut s, .Bin { file: "/copy/One.epub" })
+        assert s.gone.len() == 1 && s.notice is .Some(n) && n.text == "“One” is in the Mac’s Bin." && FakeKindle.removed().contains("documents/A/One.epub")
+        act(mut s, .BringAllBack)
+        assert drain(mut s) && s.gone.is_empty() && s.phase is .Ready { library: m } && find_book(m, "documents/A/Two.epub") is .Some(_)
+    }
+}
+
+test "a book that can't go back keeps its copy" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        let s = marks([])
+        let job = back_job("/copy/clash.epub", "documents/A/clash.epub", "Clash")
+        assert job.folder == "documents/A" && job.make && job.rename == "clash.epub"
+        // One of unknown origin goes to Downloads, and one from outside documents where it was.
+        let lost = back_job("/copy/x (2).epub", "", "X")
+        assert lost.folder == "documents/Downloads" && lost.rename == "x (2).epub"
+        let outer = back_job("/copy/x.epub", "Kids/x.epub", "X")
+        assert outer.folder == "Kids" && !outer.make
+        let cmds = ui.Cmds.new<Msg>()
+        run_jobs(mut s, [job, back_job("/copy/dup.epub", "documents/A/dup.epub", "Dup")], mut cmds)
+        assert drain(mut s) && s.jobs[0].state is .Failed { .. } && s.jobs[1].state is .Skipped { .. } && FakeKindle.binned().is_empty()
+    }
+}
+
+test "repairs a wrong ending: a new book first, then the old one goes" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        FakeKindle.put_outside(["documents/T/Emma.epub.txt", "documents/T/broken.epub.txt", "documents/T/clash.epub.txt", "documents/T/Twin.epub.txt", "documents/U/Twin.epub", "documents/Read/Mine.epub.txt", "documents/T/plain.txt"])
+        let s = ready()
+        ticks(mut s, 4)
+        act(mut s, .Show { filter: .Wrong })
+        assert s.phase is .Ready { library } && library.wrong.len() == 5 && repairable(library).len() == 3
+        // One that is here under its right name is for choosing, not for repairing.
+        act(mut s, .Repair { path: "documents/T/Twin.epub.txt" })
+        act(mut s, .Repair { path: "documents/T/plain.txt" })
+        assert !s.sending
+        act(mut s, .RepairAll)
+        assert s.sending && send_title(s) == "Repairing 3 books" && drain(mut s)
+        assert FakeKindle.sent() == ["/repair/Emma.epub", "/repair/clash.epub"] && FakeKindle.removed() == ["documents/T/Emma.epub.txt"]
+        assert job_text(s.jobs[0]) == "Now Emma.epub" && s.jobs[1].state is .Skipped { why } && why.contains("isn’t the kind") && s.jobs[2].state is .Failed { .. }
+        assert s.phase is .Ready { library: l } && find_book(l, "documents/T/Emma.epub") is .Some(_) && find_book(l, "documents/T/Emma.epub.txt") is .None && s.gone.len() == 1
+        assert FakeKindle.binned().is_empty()
+    }
+}
+
+test "a repair that stops before the old one goes can be finished" {
+    provide { Device.Fake, ui.desktop.Host.Memory } {
+        FakeKindle.put_outside(["documents/stuck/Emma.epub.txt", "documents/T/fail.epub.txt"])
+        let s = ready()
+        ticks(mut s, 4)
+        act(mut s, .RepairAll)
+        assert drain(mut s)
+        for j in s.jobs { assert j.state is .Failed { again, .. } && again }
+        // Both books of the first are there: the new one, and the old one that wouldn't go.
+        assert s.phase is .Ready { library } && find_book(library, "documents/stuck/Emma.epub") is .Some(_) && find_book(library, "documents/stuck/Emma.epub.txt") is .Some(_)
+        act(mut s, .Again { job: 1 })
+        assert drain(mut s) && s.jobs[1].state is .Done && FakeKindle.removed() == ["documents/T/fail.epub.txt"]
+        // Trying the first again doesn't send it twice.
+        let sent = FakeKindle.sent().len()
+        act(mut s, .Again { job: 0 })
+        assert drain(mut s) && FakeKindle.sent().len() == sent
+    }
+}
+
+test "clicks and keys for several books" {
+    let root = ui.key("all").child("root")
+    let head = root.child("main").child("head")
+    let a = Clicked { s: kindledrop_blood.preview.sample_state("grid") }
+    let _ = click(mut a, head.child("select"), 20.0)
+    assert a.got == [Msg.StartMarking]
+    let b = Clicked { s: kindledrop_blood.preview.sample_state("marked") }
+    let _ = click(mut b, head.child("every"), 20.0)
+    let _ = click(mut b, head.child("stop"), 20.0)
+    let actions = root.child("panel").child("actions")
+    for x in ["move", "save", "delete"] { let _ = click(mut b, actions.child(x), 20.0) }
+    // The round mark lies over the cover, and a click on it must reach the book.
+    let book = shelf_id().index(1000000).index(0).child("pick")
+    let _ = click(mut b, book, 105.0)
+    assert b.got.len() == 6 && b.got[0..5].to_vec() == [Msg.MarkAll, .StopMarking, .AskFolder, .SaveMarked, .AskDelete] && b.got[5] is .Select { .. }
+    let folders = root.child("side").child("nav").child("folders")
+    let _ = click(mut b, folders.child("in Downloads"), 100.0)
+    let _ = click(mut b, folders.child("in Downloads").child("arrow"), 8.0)
+    assert b.got[6] == Msg.Show { filter: .Folder { name: "Downloads" } } && b.got[7] == Msg.ToggleFolder { name: "Downloads" } && b.got.len() == 8
+    let card = ui.key("all").child("confirm").child("card")
+    let c = Clicked { s: kindledrop_blood.preview.sample_state("ask-folder") }
+    let _ = click(mut c, card.child("folders").child("list").index(3), 60.0)
+    // The folder they are in can't be picked.
+    let _ = click(mut c, card.child("folders").child("list").index(2), 60.0)
+    let _ = click(mut c, card.child("folders").child("new"), 60.0)
+    let _ = click(mut c, card.child("choices").child("move"), 20.0)
+    let _ = click(mut c, card.child("choices").child("keep"), 20.0)
+    assert c.got == [Msg.ToFolder { folder: "Downloads/finance" }, .NewFolder, .MoveThem, .KeepIt]
+    let n = Clicked { s: kindledrop_blood.preview.sample_state("new-folder") }
+    assert click(mut n, name_box(), 40.0) == name_box()
+    // A name that can't be used moves nothing.
+    let _ = click(mut n, card.child("choices").child("move"), 20.0)
+    assert n.got.is_empty()
+    let d = Clicked { s: kindledrop_blood.preview.sample_state("ask-delete") }
+    let _ = click(mut d, card.child("choices").child("keep"), 20.0)
+    let _ = click(mut d, card.child("choices").child("delete"), 20.0)
+    assert d.got == [Msg.KeepIt, .Delete]
+}
+
+test "clicks on deleted books and wrong endings" {
+    let main = ui.key("all").child("root").child("main")
+    let a = Clicked { s: kindledrop_blood.preview.sample_state("gone") }
+    let row = shelf_id().index(6000000).child("row")
+    let _ = click(mut a, row.child("back"), 20.0)
+    let _ = click(mut a, row.child("bin"), 10.0)
+    let _ = click(mut a, main.child("head").child("finder"), 20.0)
+    let _ = click(mut a, main.child("head").child("back"), 20.0)
+    let file = own(a.s.gone[0].file)
+    assert a.got == [Msg.BringBack { file: own(file) }, .Bin { file }, .ShowDeleted, .BringAllBack]
+    // Without the Kindle nothing goes back.
+    let u = Clicked { s: kindledrop_blood.preview.sample_state("gone") }
+    u.s.plugged = false
+    let _ = click(mut u, row.child("back"), 20.0)
+    let _ = click(mut u, main.child("head").child("back"), 20.0)
+    assert u.got.is_empty()
+    let b = Clicked { s: kindledrop_blood.preview.sample_state("wrong") }
+    let _ = click(mut b, main.child("offer").child("repair"), 20.0)
+    let first: u64 = 0
+    let last: u64 = 0
+    if b.s.phase is .Ready { library } { assert library.wrong.len() == 4; first = library.wrong[0]; last = library.wrong[3] }
+    let _ = click(mut b, shelf_id().index(7000000 + first).child("row").child("repair"), 20.0)
+    let _ = click(mut b, shelf_id().index(7000000 + last).child("row").child("choose"), 20.0)
+    assert b.got.len() == 3 && b.got[0] == Msg.RepairAll && b.got[1] is .Repair { .. } && b.got[2] is .Choose { .. }
+}
+
+fn press(mut c: Clicked, focus: bool, ch: u32, shift: bool) {
+    let w = ui.Scene.open<Msg>(4096u64, WINDOW_W, WINDOW_H)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, draw_clicked)
+    if focus {
+        let .Some(row) = w.slab.shown.find(search_box()) else { assert false; return }
+        let at = w.slab.shown.presented[row]
+        w.input_with(mut c, ui.Input.Down { x: at.x + 60.0, y: at.y + 10.0 }, draw_clicked, note_click)
+        w.input_with(mut c, ui.Input.Up { x: at.x + 60.0, y: at.y + 10.0 }, draw_clicked, note_click)
+    }
+    w.input_with(mut c, ui.Input.Key { key: .Char { ch }, mods: ui.Mods { cmd: true, shift } }, draw_clicked, note_click)
+}
+
+test "Command-A marks all books, but in the search box it selects the text" {
+    let a = Clicked { s: kindledrop_blood.preview.sample_state("grid") }
+    press(mut a, false, 97, false)
+    assert a.got == [Msg.MarkAll]
+    let b = Clicked { s: kindledrop_blood.preview.sample_state("list") }
+    press(mut b, true, 97, false)
+    assert b.got.is_empty()
+}

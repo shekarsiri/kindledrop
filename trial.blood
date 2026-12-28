@@ -1,0 +1,223 @@
+/// Tries the app's own sending and deleting on a real Kindle, without a window:
+/// `trial send FILE...`, `trial move`, `trial shelve FOLDER`, `trial repair`, `trial clean`, `trial delete`,
+/// `trial wipe` and `trial back`. `trial look` changes nothing. It only touches files named "KindleDrop Test ...".
+namespace kindledrop_blood.trial
+
+const MARK: str = "KindleDrop Test "
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+fn act(mut s: kindledrop_blood.State, move m: kindledrop_blood.Msg) needs { kindledrop_blood.Device, ui.desktop.Host } {
+    let _ = kindledrop_blood.on_msg(mut s, move m, ui.Cmds.new<kindledrop_blood.Msg>())
+}
+
+fn millis() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+fn send(mut s: kindledrop_blood.State, files: Vec<str>) -> u8 needs { kindledrop_blood.Device, ui.desktop.Host, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    for f in files { if !kindledrop_blood.file_name(f).starts_with(MARK) { say("refused: $f")?; return 2 } }
+    let start = millis()
+    act(mut s, .Dropped { files: files.clone() })
+    let last = ""
+    while s.sending {
+        std.sys.Clock.sleep(std.time.millis(100))
+        act(mut s, .SendPoll)
+        let now = ""
+        for j in s.jobs {
+            let words = match j.state {
+                .Copying { .. } => "copying"
+                _ => kindledrop_blood.job_text(j)
+            }
+            now = "$now  [${j.title}: $words]"
+        }
+        if now != last { say("${millis() - start} ms $now")?; last = now }
+    }
+    let bad: u8 = 0
+    for j in s.jobs { if !(j.state is .Done) { bad = 1 } }
+    bad
+}
+
+/// Moves test files that lie outside documents, the way the window does.
+fn move_all(mut s: kindledrop_blood.State) -> u8 needs { kindledrop_blood.Device, ui.desktop.Host, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let mine: Vec<str> = []
+    if s.phase is .Ready { library } { for b in library.books { if b.outside && b.name.starts_with(MARK) { mine.push(b.path.clone()) } } }
+    say("${mine.len()} test files to move")?
+    for path in mine {
+        let start = millis()
+        s.jobs = []
+        s.selected = path.clone()
+        act(mut s, .MoveOne)
+        let last = ""
+        while s.sending {
+            std.sys.Clock.sleep(std.time.millis(50))
+            act(mut s, .SendPoll)
+            let now = kindledrop_blood.job_text(s.jobs[0])
+            if now != last { say("  ${millis() - start} ms $now")?; last = now }
+        }
+        if s.jobs.is_empty() || !(s.jobs[0].state is .Done) { say("not moved: $path")?; return 1 }
+        say("${millis() - start} ms $path -> ${s.selected}")?
+    }
+    0
+}
+
+/// Looks which copies were read, over every book that is here more than once. Changes nothing.
+fn look(mut s: kindledrop_blood.State) -> u8 needs { kindledrop_blood.Device, ui.desktop.Host, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let start = millis()
+    while !s.sure() && millis() - start < 90000 { std.sys.Clock.sleep(std.time.millis(100)); act(mut s, .Tick) }
+    let opened: u64 = 0
+    let written: u64 = 0
+    let kept: u64 = 0
+    let extra: u64 = 0
+    if s.phase is .Ready { library } {
+        extra = library.extra
+        for b in library.books { if b.read == 1 { opened += 1 }; if b.read == 2 { written += 1 } }
+        for c in library.copies { if library.books[c.keep].read > 0 { kept += 1 } }
+    }
+    say("${millis() - start} ms, found out: ${s.traced}, stopped ${s.trace_tries} times; reading place $opened, notes $written; $extra extra copies, $kept sets keep a read copy")?
+    // Everything the clean-up would do, one line for each set.
+    if s.phase is .Ready { library } {
+        for c in library.copies {
+            let line = "set|${library.books[c.keep].read}|${library.books[c.keep].path}"
+            for i in c.extras { line = "$line|${library.books[i].read}|${library.books[i].path}" }
+            say(line)?
+        }
+        for b in library.books { if b.read > 0 { say("read|${b.read}|${b.path}")? } }
+    }
+    if s.traced { 0 } else { 1 }
+}
+
+/// Cleans up copies of test files. The window's list is first cut down to the test files, so that
+/// nothing else can be in the clean-up.
+fn clean(mut s: kindledrop_blood.State) -> u8 needs { kindledrop_blood.Device, ui.desktop.Host, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if look(mut s)? != 0 { return 1 }
+    let mine: Vec<kindledrop_blood.Book> = []
+    if s.phase is .Ready { library } { for b in library.books { if b.name.starts_with(MARK) { mine.push(b.clone()) } } }
+    for b in mine { say("  test file ${b.path}, ${b.size}")? }
+    s.shown = []
+    s.phase = .Ready { library: kindledrop_blood.Library.counted(kindledrop_blood.Library { model: "Test", total: 1, free: 1, millis: 0, today: 1, books: mine }) }
+    if s.phase is .Ready { library } {
+        for b in library.books { if !b.name.starts_with(MARK) { say("refused: ${b.path}")?; return 2 } }
+        say("${library.copies.len()} sets, ${library.extra} extra copies")?
+    }
+    let start = millis()
+    act(mut s, .AskClean)
+    act(mut s, .CleanAll)
+    let last = ""
+    while s.sending {
+        std.sys.Clock.sleep(std.time.millis(50))
+        act(mut s, .SendPoll)
+        let now = ""
+        for j in s.jobs { now = "$now  [${j.path}: ${if j.state is .Copying { .. } { "working" } else { kindledrop_blood.job_text(j) }}]" }
+        if now != last { say("${millis() - start} ms $now")?; last = now }
+    }
+    say("removed ${s.removed}, freed ${s.freed}")?
+    0
+}
+
+/// Follows the panel until it is done, printing each change.
+fn follow(mut s: kindledrop_blood.State) -> u8 needs { kindledrop_blood.Device, ui.desktop.Host, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let start = millis()
+    let last = ""
+    while s.sending {
+        std.sys.Clock.sleep(std.time.millis(50))
+        act(mut s, .SendPoll)
+        let now = ""
+        for j in s.jobs { now = "$now  [${j.name}: ${if j.state is .Copying { .. } { "working" } else { kindledrop_blood.job_text(j) }}]" }
+        if now != last { say("${millis() - start} ms $now")?; last = now }
+    }
+    let bad: u8 = 0
+    for j in s.jobs { if !(j.state is .Done) { bad = 1 } }
+    say("${kindledrop_blood.send_title(s)}")?
+    bad
+}
+
+/// Marks every test file in documents, the way clicks do. False when anything else is marked.
+fn mark_mine(mut s: kindledrop_blood.State) -> bool needs { kindledrop_blood.Device, ui.desktop.Host, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let start = millis()
+    while !s.sure() && millis() - start < 90000 { std.sys.Clock.sleep(std.time.millis(100)); act(mut s, .Tick) }
+    say("${millis() - start} ms to find out what was read: ${s.traced}")?
+    let mine: Vec<str> = []
+    if s.phase is .Ready { library } { for b in library.books { if !b.outside && b.name.starts_with(MARK) { mine.push(b.path.clone()) } } }
+    act(mut s, .StartMarking)
+    for path in mine { act(mut s, .Select { path: path.clone() }) }
+    for path in s.marked { say("  marked $path")?; if !kindledrop_blood.file_name(path).starts_with(MARK) { return false } }
+    s.traced && !s.marked.is_empty()
+}
+
+/// Moves all test files to a folder in documents, which is made when it is new.
+fn shelve(mut s: kindledrop_blood.State, folder: str) -> u8 needs { kindledrop_blood.Device, ui.desktop.Host, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if !mark_mine(mut s)? { return 1 }
+    act(mut s, .AskFolder)
+    act(mut s, .ToFolder { folder: folder[0..folder.len()].clone() })
+    act(mut s, .MoveThem)
+    follow(mut s)?
+}
+
+/// Deletes all test files at once.
+fn wipe(mut s: kindledrop_blood.State) -> u8 needs { kindledrop_blood.Device, ui.desktop.Host, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if !mark_mine(mut s)? { return 1 }
+    act(mut s, .AskDelete)
+    act(mut s, .Delete)
+    while s.work is .Some(_) { std.sys.Clock.sleep(std.time.millis(50)); act(mut s, .WorkPoll) }
+    follow(mut s)?
+}
+
+/// Repairs the test files with a wrong ending, one after the other.
+fn repair(mut s: kindledrop_blood.State) -> u8 needs { kindledrop_blood.Device, ui.desktop.Host, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let mine: Vec<str> = []
+    if s.phase is .Ready { library } { for i in library.wrong { if library.books[i].name.starts_with(MARK) { mine.push(library.books[i].path.clone()) } } }
+    say("${mine.len()} test files to repair")?
+    for path in mine { act(mut s, .Repair { path: path.clone() }); let _ = follow(mut s)? }
+    0
+}
+
+/// Puts deleted test files back.
+fn back(mut s: kindledrop_blood.State) -> u8 needs { kindledrop_blood.Device, ui.desktop.Host, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let mine: Vec<str> = []
+    for d in s.gone { if kindledrop_blood.file_name(d.file).starts_with(MARK) { mine.push(d.file.clone()); say("  ${d.file} was at ${d.path}")? } }
+    for file in mine { act(mut s, .BringBack { file: file.clone() }); if follow(mut s)? != 0 { return 1 } }
+    0
+}
+
+fn delete(mut s: kindledrop_blood.State) -> u8 needs { kindledrop_blood.Device, ui.desktop.Host, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let mine: Vec<str> = []
+    if s.phase is .Ready { library } { for b in library.books { if b.path.starts_with("documents/") && b.name.starts_with(MARK) { mine.push(b.path.clone()) } } }
+    say("${mine.len()} test files to delete")?
+    for path in mine {
+        let start = millis()
+        s.selected = path.clone()
+        act(mut s, .AskDelete)
+        act(mut s, .Delete)
+        while s.work is .Some(_) { std.sys.Clock.sleep(std.time.millis(50)); act(mut s, .WorkPoll) }
+        if s.notice is .Some(n) {
+            say("${millis() - start} ms $path: ${n.text}  ${n.file}")?
+            if n.bad { return 1 }
+        } else { say("nothing happened for $path")?; return 1 }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    provide { ui.desktop.Host.Live, kindledrop_blood.Kindle, kindledrop_blood.Device.Live } {
+        let args = std.os.args()
+        if args.len() == 0 { say("usage: trial send FILE... | trial move | trial shelve FOLDER | trial repair | trial back | trial look | trial clean | trial delete | trial wipe")?; return 2 }
+        let s = kindledrop_blood.State {}
+        act(mut s, .Open)
+        let waited: u64 = 0
+        while !s.fresh && waited < 600 { std.sys.Clock.sleep(std.time.millis(100)); act(mut s, .Poll); waited += 1 }
+        if !s.fresh { say("not read: ${s.trouble}")?; return 1 }
+        say("read ${s.shown.len()} books")?
+        let code: u8 = 2
+        if args[0] == "send" { code = send(mut s, [args[i].clone() for i in 1u64..args.len()])? }
+        if args[0] == "move" { code = move_all(mut s)? }
+        if args[0] == "shelve" && args.len() == 2 { code = shelve(mut s, args[1])? }
+        if args[0] == "wipe" { code = wipe(mut s)? }
+        if args[0] == "repair" { code = repair(mut s)? }
+        if args[0] == "back" { code = back(mut s)? }
+        if args[0] == "look" { code = look(mut s)? }
+        if args[0] == "clean" { code = clean(mut s)? }
+        if args[0] == "delete" { code = delete(mut s)? }
+        kindledrop_blood.Device.finish()
+        say("now ${s.shown.len()} books")?
+        code
+    }
+}

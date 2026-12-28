@@ -1,0 +1,595 @@
+/// The books in the middle of the window: covers, the list, and duplicates. Only the rows near
+/// the visible part are drawn, so a thousand books cost no more than fifty.
+namespace kindledrop_blood
+
+const CARD_W: f32 = 126.0
+const CARD_GAP: f32 = 13.0
+const CARDS_H: f32 = 219.0
+const HEAD_H: f32 = 34.0
+const LINE_H: f32 = 48.0
+const COPY_H: f32 = 32.0
+const SET_H: f32 = 62.0
+/// A deleted book, and a book with the wrong ending.
+const GONE_H: f32 = 58.0
+const WRONG_H: f32 = 76.0
+/// How far beyond the visible part rows are drawn, and how far to scroll before drawing more.
+pub const BEYOND: f32 = 700.0
+pub const REDRAW_AFTER: f32 = 250.0
+
+enum RowKind { Head { text: str }, Cards { from: u64, to: u64 }, Line { at: u64 }, Copies { group: u64 }, Set { at: u64 }, Gap { number: u32 }, Gone { at: u64 }, Wrong { at: u64 }, Foot }
+struct Row { y: f32, h: f32, kind: RowKind }
+
+@derive(Copy, Eq) pub enum PicKind { Card, Panel, Thumb }
+/// A cover in the window's memory. The window holds 256 at most.
+pub struct Pic { key: u64, kind: PicKind, id: ui.ImageId }
+
+fn alike(a: PicKind, b: PicKind) -> bool {
+    match a { .Card => b is .Card, .Panel => b is .Panel, .Thumb => b is .Thumb }
+}
+
+fn pic_of(pics: Vec<Pic>, key: u64, kind: PicKind) -> Option<ui.ImageId> {
+    for p in pics { if p.key == key && alike(p.kind, kind) { return .Some(p.id) } }
+    .None
+}
+
+fn has_panel(s: State) -> bool { !s.jobs.is_empty() || s.marking || s.picked() is .Some(_) || s.chosen() is .Some(_) }
+/// The width books have, and the height: the window without the bars around them.
+fn shelf_w(s: State) -> f32 { s.view.w - SIDE_W - (if has_panel(s) { PANEL_W } else { 0.0 }) - 48.0 }
+fn shelf_h(s: State) -> f32 { if s.shelf > 0.0 { s.shelf } else { s.view.h - 130.0 } }
+
+fn columns_in(width: f32) -> u64 { std.num.max(((width + CARD_GAP) / (CARD_W + CARD_GAP)).to_u64(), 1u64) }
+
+fn rows_of(s: State, l: Library, width: f32) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let y: f32 = 0.0
+    if s.filter is .Twice {
+        for g in 0..l.groups.len() {
+            let h = 56.0 + l.groups[g].books.len().to_f32() * COPY_H
+            out.push(Row { y, h, kind: .Copies { group: g } })
+            y += h
+        }
+        return out
+    }
+    if s.filter is .Deleted {
+        let last: u32 = 0
+        for k in 0..s.gone.len() {
+            let day = s.gone[k].day
+            if k == 0 || day != last { let h = if k == 0 { HEAD_H } else { HEAD_H + 20.0 }; out.push(Row { y, h, kind: .Head { text: near_day(day, l.today) } }); y += h; last = day }
+            out.push(Row { y, h: GONE_H, kind: .Gone { at: k } })
+            y += GONE_H
+        }
+        out.push(Row { y, h: 60.0, kind: .Foot })
+        return out
+    }
+    if s.filter is .Wrong {
+        for i in l.wrong { out.push(Row { y, h: WRONG_H, kind: .Wrong { at: i } }); y += WRONG_H }
+        return out
+    }
+    if s.filter is .Series {
+        let cols = columns_in(width)
+        for k in 0..s.sets.len() {
+            let r = s.sets[k]
+            out.push(Row { y, h: SET_H, kind: .Set { at: k } })
+            y += SET_H
+            let i = r.from
+            // In the list, a few missing books show where they belong.
+            let gaps: Vec<u32> = if s.list && r.open && s.query.trim().is_empty() { l.sets[r.set].gaps.clone() } else { [] }
+            let next: u64 = 0
+            while i < r.to {
+                while next < gaps.len() && l.books[s.shown[i]].number > gaps[next] {
+                    out.push(Row { y, h: LINE_H, kind: .Gap { number: gaps[next] } })
+                    y += LINE_H
+                    next += 1
+                }
+                let end = if s.list { i + 1 } else { std.num.min(i + cols, r.to) }
+                let h = if s.list { LINE_H } else { CARDS_H }
+                out.push(Row { y, h, kind: if s.list { .Line { at: i } } else { .Cards { from: i, to: end } } })
+                y += h
+                i = end
+            }
+        }
+        return out
+    }
+    if s.list {
+        for k in 0..s.shown.len() { out.push(Row { y, h: LINE_H, kind: .Line { at: k } }); y += LINE_H }
+        return out
+    }
+    let cols = columns_in(width)
+    let i: u64 = 0
+    let last = ""
+    while i < s.shown.len() {
+        let head = heading(l.books[s.shown[i]], s.filter, s.sort)
+        if (i == 0 || head != last) && !head.is_empty() { out.push(Row { y, h: HEAD_H, kind: .Head { text: head.clone() } }); y += HEAD_H }
+        let end = i + 1
+        while end < s.shown.len() && end < i + cols && heading(l.books[s.shown[end]], s.filter, s.sort) == head { end += 1 }
+        out.push(Row { y, h: CARDS_H, kind: .Cards { from: i, to: end } })
+        y += CARDS_H
+        last = head
+        i = end
+    }
+    out
+}
+
+/// "Today", "Yesterday", or "28 Dec 2026".
+fn near_day(day: u32, today: u32) -> str { if day == today { "Today" } else if day == day_before(today) { "Yesterday" } else { day_text(day) } }
+
+/// The day before, both as 20261228.
+fn day_before(day: u32) -> u32 {
+    if day % 100 > 1 { return day - 1 }
+    let y = day / 10000
+    let m = day / 100 % 100
+    if m <= 1 { return (y - 1) * 10000 + 1231 }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+    let end: u32 = if m == 3 { if leap { 29 } else { 28 } } else if m == 5 || m == 7 || m == 10 || m == 12 { 30 } else { 31 }
+    y * 10000 + (m - 1) * 100 + end
+}
+
+fn near(s: State, r: Row, beyond: f32) -> bool { r.y + r.h > s.scroll - beyond && r.y < s.scroll + s.view.h + beyond }
+
+fn holds(s: State, r: Row, k: u64) -> bool {
+    match r.kind {
+        .Cards { from, to } => k >= from && k < to
+        .Line { at } => at == k
+        _ => false
+    }
+}
+
+/// The place in `shown` of the first book in view.
+fn first_in_view(rows: Vec<Row>, scroll: f32) -> Option<u64> {
+    for r in rows {
+        if r.y + r.h <= scroll + 1.0 { continue }
+        match r.kind {
+            .Cards { from, .. } => return .Some(from)
+            .Line { at } => return .Some(at)
+            _ => {}
+        }
+    }
+    .None
+}
+
+fn y_of(s: State, rows: Vec<Row>, k: u64) -> Option<f32> {
+    for r in rows { if holds(s, r, k) { return .Some(r.y) } }
+    .None
+}
+
+/// The panel on the right narrows the shelf, which moves books to other rows. This scrolls so that
+/// the selected book, or else the first one in view, stays where it was on the screen.
+pub fn hold(mut s: State, before: f32) {
+    if s.jump is .Some(_) || own_page(s.filter) || s.shown.is_empty() { return }
+    let .Ready { library } = s.phase else { return }
+    let was = rows_of(s, library, before)
+    let now = rows_of(s, library, shelf_w(s))
+    let anchor = first_in_view(was, s.scroll)
+    if s.picked() is .Some(i) {
+        for k in 0..s.shown.len() {
+            if s.shown[k] == i && y_of(s, was, k) is .Some(y) && y + CARDS_H > s.scroll && y < s.scroll + shelf_h(s) { anchor = .Some(k) }
+        }
+    }
+    let .Some(k) = anchor else { return }
+    if y_of(s, was, k) is .Some(y0) && y_of(s, now, k) is .Some(y1) {
+        let last = now[now.len() - 1]
+        let most = std.num.max(last.y + last.h - shelf_h(s), 0.0)
+        s.jump = .Some(std.num.min(std.num.max(s.scroll + y1 - y0, 0.0), most))
+    }
+}
+
+/// The book an arrow key leads to.
+pub fn step(s: State, by: Step) -> Option<u64> {
+    let .Ready { library } = s.phase else { return .None }
+    if own_page(s.filter) || s.shown.is_empty() { return .None }
+    let at: Option<u64> = .None
+    if s.picked() is .Some(i) { for k in 0..s.shown.len() { if s.shown[k] == i { at = .Some(k) } } }
+    let .Some(k) = at else { return .Some(s.shown[first_in_view(rows_of(s, library, shelf_w(s)), s.scroll) ?? 0u64]) }
+    let last = s.shown.len() - 1
+    if by is .Left || (s.list && by is .Up) { return if k == 0 { .None } else { .Some(s.shown[k - 1]) } }
+    if by is .Right || (s.list && by is .Down) { return if k == last { .None } else { .Some(s.shown[k + 1]) } }
+    // Up and down keep the column, or take the last book of a shorter row.
+    let before: Option<(u64, u64)> = .None
+    let column: Option<u64> = .None
+    for r in rows_of(s, library, shelf_w(s)) {
+        let .Cards { from, to } = r.kind else { continue }
+        if column is .Some(c) { return .Some(s.shown[std.num.min(from + c, to - 1)]) }
+        if k >= from && k < to {
+            if by is .Up { return if before is .Some(b) { .Some(s.shown[std.num.min(b.0 + k - from, b.1 - 1)]) } else { .None } }
+            column = .Some(k - from)
+        }
+        before = .Some((from, to))
+    }
+    .None
+}
+
+/// Where to scroll so the selected book is in view; None when it already is.
+pub fn reveal(s: State) -> Option<f32> {
+    let .Ready { library } = s.phase else { return .None }
+    let .Some(i) = s.picked() else { return .None }
+    let head: f32 = 0.0
+    for r in rows_of(s, library, shelf_w(s)) {
+        let here = match r.kind {
+            .Cards { from, to } => { let found = false; for k in from..to { if s.shown[k] == i { found = true } }; found }
+            .Line { at } => s.shown[at] == i
+            _ => false
+        }
+        if here {
+            // Bring the heading along when the row is the first below it.
+            if r.y - head < s.scroll { return .Some(r.y - head) }
+            if r.y + r.h > s.scroll + shelf_h(s) { return .Some(r.y + r.h - shelf_h(s)) }
+            return .None
+        }
+        head = if r.kind is .Head { .. } | .Set { .. } { r.h } else { 0.0 }
+    }
+    .None
+}
+
+pub struct Wanted { key: u64, kind: PicKind }
+
+/// The covers to have ready, the visible ones first. `unknown` gets books not looked at yet.
+pub fn wanted(s: State, mut unknown: Vec<u64>) -> Vec<Wanted> {
+    let out: Vec<Wanted> = []
+    let .Ready { library } = s.phase else { return out }
+    if s.picked() is .Some(i) && library.books[i].cover { out.push(Wanted { key: library.books[i].key, kind: .Panel }) }
+    // The first of the marked books, as many as the panel can show.
+    for n in 0..std.num.min(s.marked.len(), 14u64) { if find_book(library, s.marked[n]) is .Some(i) { want(library.books[i], .Thumb, mut out, mut unknown) } }
+    let rows = rows_of(s, library, shelf_w(s))
+    for beyond in [0.0f32, BEYOND] {
+        for r in rows {
+            if !near(s, r, beyond) || (beyond > 0.0 && near(s, r, 0.0)) { continue }
+            match r.kind {
+                .Head { .. } => {}
+                .Gap { .. } => {}
+                .Foot => {}
+                .Wrong { .. } => {}
+                .Gone { at } => if s.gone[at].book.cover { out.push(Wanted { key: s.gone[at].book.key, kind: .Thumb }) }
+                .Cards { from, to } => for k in from..to { want(library.books[s.shown[k]], .Card, mut out, mut unknown) }
+                .Line { at } => want(library.books[s.shown[at]], .Thumb, mut out, mut unknown)
+                .Set { at } => { let set = library.sets[s.sets[at].set]; for n in 0..std.num.min(set.books.len(), 3u64) { want(library.books[set.books[n]], .Thumb, mut out, mut unknown) } }
+                .Copies { group } => want(library.books[library.groups[group].books[0]], .Thumb, mut out, mut unknown)
+            }
+        }
+    }
+    out
+}
+
+fn want(b: Book, kind: PicKind, mut out: Vec<Wanted>, mut unknown: Vec<u64>) {
+    if b.cover { out.push(Wanted { key: b.key, kind }) } else if unknown.len() < 60 { unknown.push(b.key) }
+}
+
+fn draw_cover(p: Look, pics: Vec<Pic>, mut v: ui.View<Msg>, b: Book, w: f32, h: f32, size: f32, kind: PicKind) {
+    if pic_of(pics, b.key, kind) is .Some(id) {
+        let round = v.style(ui.Style { radius: 3.0 })
+        v.image_styled("cover", ui.Size { w, h }, id, round)
+        return
+    }
+    let paper = rgb(0xF3EEE2)
+    let st = v.style(ui.Style { bg: .Some(cover_color(b.ink)), radius: 3.0, pad: ui.Insets.all(w / 10.0), clip_children: true })
+    let rule = v.style(ui.Style { bg: .Some(paper.with_alpha(0.7)) })
+    v.col("cover", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: w / 12.0, style: st }) { mut v =>
+        v.rect("rule", ui.Box { w: .Fixed { pt: w / 5.0 }, h: .Fixed { pt: 2.0 }, style: rule })
+        v.col("title", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => say(mut v, "t", cover_title(b.title), size, COVER_BOLD, paper) }
+        if !b.author.is_empty() { say(mut v, "author", cut(b.author, 30), size - 3.0, COVER_PLAIN, paper.with_alpha(0.82)) }
+    }
+}
+
+fn draw_thumb(pics: Vec<Pic>, mut v: ui.View<Msg>, b: Book, w: f32, h: f32) {
+    if pic_of(pics, b.key, .Thumb) is .Some(id) { v.image_styled("thumb", ui.Size { w, h }, id, v.style(ui.Style { radius: 2.0 })) }
+    else { v.rect("thumb", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { bg: .Some(cover_color(b.ink)), radius: 2.0 }) }) }
+}
+
+fn draw_card(p: Look, s: State, mut v: ui.View<Msg>, k: u64, b: Book, on: bool) {
+    let ring = v.style(ui.Style {
+        border: .Some(if on { p.mark } else { ui.Color.clear() }), hover_border: .Some(if on { p.mark } else { p.edge })
+        border_w: 2.0, radius: 6.0, pad: ui.Insets.all(4.0)
+    })
+    v.stack("pick", ui.Box { w: .Fixed { pt: CARD_W }, h: .Fixed { pt: 178.0 }, style: ring }) { mut v =>
+        draw_cover(p, s.pics, mut v, b, 118.0, 170.0, 14.0, .Card)
+        if s.marking {
+            let corner = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+            v.col("corner", ui.Box { w: .Fixed { pt: 118.0 }, h: .Fixed { pt: 170.0 }, align: .End, justify: .End, style: corner }) { mut v => draw_tick(p, mut v, on, true) }
+        }
+    }
+    v.on_click(.Select { path: own(b.path) })
+    v.describe(if on { ui.SELECTED } else { 0u8 }, b.title)
+    let under = v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0) })
+    v.row("facts", ui.Box { gap: 7.0, align: .Center, style: under }) { mut v =>
+        if s.filter is .Series {
+            v.col("number", ui.Box {}) { mut v => say(mut v, "t", if b.number > 0 { "Book ${b.number}" } else { own(b.format) }, 12.0, ui.FACE_MEDIUM, p.ink) }
+            if s.copies[k] > 1 { say(mut v, "copies", "${s.copies[k]} copies", 12.0, ui.FACE_REGULAR, p.dim) }
+        } else {
+            say(mut v, "format", b.format, 11.0, ui.FACE_SEMIBOLD, format_color(p, b.format))
+            say(mut v, "size", size_text(b.size), 12.0, ui.FACE_REGULAR, p.dim)
+        }
+    }
+}
+
+/// The round mark of a book while marking several. Over a cover it needs a ground of its own.
+fn draw_tick(p: Look, mut v: ui.View<Msg>, on: bool, over: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { p.fill } else if over { rgb(0x15171A).with_alpha(0.55) } else { ui.Color.clear() })
+        border: .Some(if on { p.fill } else if over { rgb(0xFFFFFF).with_alpha(0.85) } else { p.dim }), border_w: 1.5, radius: 10.0
+    })
+    v.row("tick", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        if on { icon(mut v, "icon", "checkmark", 9.0, p.on_fill) }
+    }
+}
+
+/// Whether a book is drawn as picked: the selected one, or one of the marked.
+fn is_on(s: State, b: Book) -> bool { if s.marking { s.marked.contains(b.path) } else { s.selected == b.path } }
+
+/// `text` with the first word of the search marked where it appears.
+fn say_found(p: Look, mut v: ui.View<Msg>, key: str, text: str, query: str, face: u8, color: ui.Color) {
+    let words = lower(query.trim()).split(" ")
+    let word = words[0]
+    let at = if word.is_empty() { Option<u64>.None } else { find_at(lower(text), word, 0) }
+    let .Some(from) = at else { say_line(mut v, key, text, 13.0, face, color); return }
+    let to = from + word.len()
+    let clip = v.style(ui.Style { clip_children: true })
+    let hit = v.style(ui.Style { bg: .Some(p.fill), radius: 2.0 })
+    v.row(key, ui.Box { h: .Fixed { pt: 16.25 }, style: clip }) { mut v =>
+        if from > 0 { say(mut v, "before", text[0..from], 13.0, face, color) }
+        v.row("hit", ui.Box { w: .Hug, style: hit }) { mut v => say(mut v, "t", text[from..to], 13.0, face, p.on_fill) }
+        if to < text.len() { say(mut v, "after", text[to..text.len()], 13.0, face, color) }
+    }
+}
+
+fn list_head(p: Look, mut v: ui.View<Msg>, text: str, w: ui.Sizing, sort: Option<Sort>, now: Sort) {
+    let on = if sort is .Some(x) { x == now } else { false }
+    v.row(text, ui.Box { w, align: .Center, gap: 4.0 }) { mut v =>
+        say(mut v, "t", text, 12.0, ui.FACE_MEDIUM, if on { p.ink } else { p.dim })
+        if on { icon(mut v, "icon", "chevron.down", 9.0, p.mark) }
+    }
+    if sort is .Some(x) { v.on_click(.Order { sort: x }) }
+}
+
+struct Columns { author: f32, folder: f32 }
+
+fn columns(width: f32) -> Columns {
+    Columns { author: if width > 860.0 { 170.0 } else { 130.0 }, folder: if width > 860.0 { 130.0 } else { 0.0 } }
+}
+
+fn draw_list_head(p: Look, s: State, mut v: ui.View<Msg>, width: f32) {
+    let c = columns(width)
+    let fixed = s.filter is .Series
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("columns", ui.Box { gap: 12.0, style: st }) { mut v =>
+        list_head(p, mut v, "Title", .Fill, if fixed { .None } else { .Some(.Title) }, s.sort)
+        list_head(p, mut v, "Author", .Fixed { pt: c.author }, if fixed { .None } else { .Some(.Author) }, s.sort)
+        list_head(p, mut v, "Format", .Fixed { pt: 52.0 }, .None, s.sort)
+        list_head(p, mut v, "Size", .Fixed { pt: 70.0 }, if fixed { .None } else { .Some(.Largest) }, s.sort)
+        list_head(p, mut v, "Added", .Fixed { pt: 88.0 }, if fixed { .None } else { .Some(.Newest) }, s.sort)
+        if c.folder > 0.0 { list_head(p, mut v, "Folder", .Fixed { pt: c.folder }, .None, s.sort) }
+    }
+    rule(p, mut v, "rule")
+}
+
+fn folder_text(b: Book) -> str {
+    if !b.folder.is_empty() { way_text(b.folder) } else if b.outside { "Top of the Kindle" } else { "No folder" }
+}
+
+/// The folder of a book in a word: its own in documents, or the top one outside, which tells copies apart.
+fn shelf_text(b: Book) -> str {
+    if b.folder.is_empty() { folder_text(b) }
+    else if b.outside && find_at(b.folder, "/", 0) is .Some(slash) { own(b.folder[0..slash]) }
+    else { file_name(b.folder) }
+}
+
+fn draw_line(p: Look, s: State, b: Book, mut v: ui.View<Msg>, i: u64, width: f32) {
+    let c = columns(width)
+    let title_w = width - 20.0 - c.author - c.folder - 52.0 - 70.0 - 88.0 - 34.0 - (if c.folder > 0.0 { 60.0 } else { 48.0 }) - (if s.marking { 32.0 } else { 0.0 })
+    let most = std.num.max((title_w / 7.2).to_u64(), 12u64)
+    let on = is_on(s, b)
+    let st = v.style(ui.Style { bg: .Some(if on { p.raised } else { ui.Color.clear() }), hover_bg: .Some(if on { p.raised } else { p.panel }), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0) })
+    v.row_ix(i, ui.Box { h: .Fixed { pt: LINE_H }, align: .Center, gap: 12.0, style: st }) { mut v =>
+        if s.marking { draw_tick(p, mut v, on, false) }
+        draw_thumb(s.pics, mut v, b, 22.0, 32.0)
+        v.col("name", ui.Box { gap: 1.0 }) { mut v =>
+            say_found(p, mut v, "title", cut(b.title, most), s.query, ui.FACE_MEDIUM, p.ink)
+            if b.number > 0 { say_line(mut v, "number", if b.series == b.author { "Book ${b.number}" } else { "${cut(b.series, most)}, book ${b.number}" }, 12.0, ui.FACE_REGULAR, p.dim) }
+        }
+        v.col("author", ui.Box { w: .Fixed { pt: c.author } }) { mut v => say_found(p, mut v, "t", cut(b.author, (c.author / 7.2).to_u64()), s.query, ui.FACE_REGULAR, p.muted) }
+        v.col("format", ui.Box { w: .Fixed { pt: 52.0 } }) { mut v => say(mut v, "t", b.format, 11.0, ui.FACE_SEMIBOLD, format_color(p, b.format)) }
+        v.col("size", ui.Box { w: .Fixed { pt: 70.0 } }) { mut v => say(mut v, "t", size_text(b.size), 13.0, ui.FACE_REGULAR, p.muted) }
+        v.col("added", ui.Box { w: .Fixed { pt: 88.0 } }) { mut v => say(mut v, "t", day_text(b.day), 13.0, ui.FACE_REGULAR, p.muted) }
+        if c.folder > 0.0 { v.col("folder", ui.Box { w: .Fixed { pt: c.folder } }) { mut v => say_line(mut v, "t", cut(shelf_text(b), 18), 13.0, ui.FACE_REGULAR, p.muted) } }
+    }
+    v.on_click(.Select { path: own(b.path) })
+    v.describe(if on { ui.SELECTED } else { 0u8 }, b.title)
+}
+
+/// One series: a row that opens and closes.
+fn draw_set(p: Look, s: State, l: Library, mut v: ui.View<Msg>, k: u64) {
+    let row = s.sets[k]
+    let set = l.sets[row.set]
+    let st = v.style(ui.Style { bg: .Some(if row.open { p.raised } else { p.panel }), hover_bg: .Some(if row.open { p.line } else { p.raised }), radius: 9.0, pad: ui.Insets.xy(12.0, 0.0) })
+    v.col_ix(3000000 + row.set, ui.Box { h: .Fixed { pt: SET_H } }) { mut v =>
+        v.row("set", ui.Box { h: .Fixed { pt: SET_H - 8.0 }, align: .Center, gap: 12.0, style: st }) { mut v =>
+            v.row("arrow", ui.Box { w: .Fixed { pt: 14.0 }, justify: .Center }) { mut v => icon(mut v, "icon", if row.open { "chevron.down" } else { "chevron.right" }, 11.0, if row.open { p.ink } else { p.muted }) }
+            v.row("covers", ui.Box { w: .Fixed { pt: 72.0 }, gap: 3.0 }) { mut v =>
+                for n in 0..std.num.min(set.books.len(), 3u64) { v.col_ix(n, ui.Box { w: .Fixed { pt: 22.0 } }) { mut v => draw_thumb(s.pics, mut v, l.books[set.books[n]], 22.0, 32.0) } }
+            }
+            v.col("names", ui.Box { gap: 1.0 }) { mut v =>
+                say_line(mut v, "name", cut(set.name, 60), 14.0, ui.FACE_SEMIBOLD, p.ink)
+                if !set.author.is_empty() && set.author != set.name { say_line(mut v, "author", cut(set.author, 60), 12.0, ui.FACE_REGULAR, p.muted) }
+            }
+            v.col("counts", ui.Box { w: .Fixed { pt: 180.0 }, align: .End, gap: 1.0 }) { mut v =>
+                v.col("n", ui.Box { w: .Hug }) { mut v => say(mut v, "t", if s.query.trim().is_empty() { books_text(set.books.len()) } else { "${row.to - row.from} of ${books_text(set.books.len())}" }, 13.0, ui.FACE_MEDIUM, p.ink) }
+                if set.last > 0 { v.col("span", ui.Box { w: .Hug }) { mut v => say(mut v, "t", set.span(), 12.0, ui.FACE_REGULAR, p.dim) } }
+            }
+        }
+        v.on_click(.ToggleSeries { name: own(set.name) })
+        v.describe(if row.open { ui.SELECTED } else { 0u8 }, "${set.name}, ${books_text(set.books.len())}")
+    }
+}
+
+/// A book in an open series, in the list.
+fn draw_part(p: Look, s: State, b: Book, mut v: ui.View<Msg>, i: u64, width: f32) {
+    let on = is_on(s, b)
+    let most = std.num.max(((width - 420.0 - (if s.marking { 34.0 } else { 0.0 })) / 7.2).to_u64(), 12u64)
+    let st = v.style(ui.Style { bg: .Some(if on { p.raised } else { ui.Color.clear() }), hover_bg: .Some(if on { p.raised } else { p.panel }), radius: 7.0, pad: ui.Insets { left: 38.0, top: 6.0, right: 12.0, bottom: 6.0 } })
+    v.row_ix(i, ui.Box { h: .Fixed { pt: LINE_H }, align: .Center, gap: 14.0, style: st }) { mut v =>
+        if s.marking { draw_tick(p, mut v, on, false) }
+        draw_thumb(s.pics, mut v, b, 22.0, 32.0)
+        v.col("number", ui.Box { w: .Fixed { pt: 54.0 } }) { mut v => say(mut v, "t", if b.number > 0 { "Book ${b.number}" } else { "" }, 12.0, ui.FACE_REGULAR, p.muted) }
+        v.col("name", ui.Box {}) { mut v => say_found(p, mut v, "t", cut(b.title, most), s.query, ui.FACE_MEDIUM, p.ink) }
+        v.col("copies", ui.Box { w: .Fixed { pt: 60.0 } }) { mut v => say(mut v, "t", if s.copies[i] > 1 { "${s.copies[i]} copies" } else { "" }, 12.0, ui.FACE_REGULAR, p.dim) }
+        v.col("format", ui.Box { w: .Fixed { pt: 40.0 } }) { mut v => say(mut v, "t", b.format, 11.0, ui.FACE_SEMIBOLD, format_color(p, b.format)) }
+        v.col("added", ui.Box { w: .Fixed { pt: 84.0 } }) { mut v => say(mut v, "t", day_text(b.day), 12.0, ui.FACE_REGULAR, p.muted) }
+    }
+    v.on_click(.Select { path: own(b.path) })
+    v.describe(if on { ui.SELECTED } else { 0u8 }, b.title)
+}
+
+/// A missing book of a series, where it would be.
+fn draw_gap(p: Look, mut v: ui.View<Msg>, number: u32) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 38.0, top: 6.0, right: 12.0, bottom: 6.0 } })
+    let empty = v.style(ui.Style { border: .Some(p.edge), border_w: 1.0, radius: 2.0 })
+    v.row("gap", ui.Box { h: .Fixed { pt: LINE_H }, align: .Center, gap: 14.0, style: st }) { mut v =>
+        v.rect("thumb", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 32.0 }, style: empty })
+        v.col("number", ui.Box { w: .Fixed { pt: 54.0 } }) { mut v => say(mut v, "t", "Book $number", 12.0, ui.FACE_REGULAR, p.dim) }
+        say(mut v, "t", "Not on your Kindle", 13.0, ui.FACE_REGULAR, p.dim)
+    }
+}
+
+/// A deleted book, with its copy on this Mac.
+fn draw_gone(p: Look, s: State, d: Deleted, mut v: ui.View<Msg>, i: u64, width: f32) {
+    let b = d.book
+    let free = s.usable() && idle(s)
+    let folder_w: f32 = if width > 860.0 { 150.0 } else { 100.0 }
+    let most = std.num.max(((width - 420.0 - folder_w) / 7.4).to_u64(), 12u64)
+    let st = v.style(ui.Style { pad: ui.Insets.xy(4.0, 8.0) })
+    v.col_ix(6000000 + i, ui.Box { h: .Fixed { pt: GONE_H } }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed { pt: GONE_H - 1.0 }, align: .Center, gap: 12.0, style: st }) { mut v =>
+            draw_thumb(s.pics, mut v, b, 28.0, 41.0)
+            v.col("names", ui.Box { gap: 1.0 }) { mut v =>
+                say_line(mut v, "title", cut(b.title, most), 14.0, ui.FACE_SEMIBOLD, p.ink)
+                if !b.author.is_empty() { say_line(mut v, "author", cut(b.author, most), 12.0, ui.FACE_REGULAR, p.muted) }
+            }
+            v.col("format", ui.Box { w: .Fixed { pt: 44.0 } }) { mut v => say(mut v, "t", b.format, 11.0, ui.FACE_SEMIBOLD, format_color(p, b.format)) }
+            v.col("folder", ui.Box { w: .Fixed { pt: folder_w } }) { mut v => say_line(mut v, "t", if d.path.is_empty() { "Not known" } else { cut(shelf_text(b), (folder_w / 7.2).to_u64()) }, 12.0, ui.FACE_REGULAR, p.muted) }
+            v.col("size", ui.Box { w: .Fixed { pt: 62.0 } }) { mut v => say(mut v, "t", size_text(b.size), 12.0, ui.FACE_REGULAR, p.muted) }
+            v.col("time", ui.Box { w: .Fixed { pt: 40.0 } }) { mut v => say(mut v, "t", time_text(d.time), 12.0, ui.FACE_REGULAR, p.dim) }
+            button(p, mut v, "back", "", "Put back", .Plain, free, .Hug, .BringBack { file: own(d.file) })
+            icon_button(p, mut v, "bin", "trash", "Move the copy of ${b.title} to the Mac’s Bin", false, .Bin { file: own(d.file) })
+        }
+        rule(p, mut v, "rule")
+    }
+}
+
+/// A book with the wrong ending, and what can be done about it.
+fn draw_wrong(p: Look, s: State, l: Library, i: u64, mut v: ui.View<Msg>, width: f32) {
+    let b = l.books[i]
+    let free = s.usable() && idle(s)
+    let spare = spare_of(l, i)
+    let most = std.num.max(((width - 260.0) / 7.4).to_u64(), 12u64)
+    let st = v.style(ui.Style { pad: ui.Insets.xy(4.0, 6.0) })
+    v.col_ix(7000000 + i, ui.Box { h: .Fixed { pt: WRONG_H } }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed { pt: WRONG_H - 1.0 }, align: .Center, gap: 14.0, style: st }) { mut v =>
+            icon(mut v, "icon", "bandage", 14.0, p.mark)
+            v.col("names", ui.Box { gap: 3.0 }) { mut v =>
+                say_line(mut v, "name", cut(b.name, most), 14.0, ui.FACE_SEMIBOLD, p.ink)
+                v.row("becomes", ui.Box { gap: 5.0 }) { mut v =>
+                    say(mut v, "k", "becomes", 12.0, ui.FACE_REGULAR, p.dim)
+                    say_line(mut v, "t", cut(right_name(b), most), 12.0, ui.FACE_MEDIUM, p.good)
+                }
+                if spare is .Some(j) { say_line(mut v, "why", cut("You already have this book as ${l.books[j].name}", most + 10), 12.0, ui.FACE_REGULAR, p.muted) }
+                else if b.read > 0 { say_line(mut v, "why", "The Kindle won’t carry ${if b.read == 2 { "your notes" } else { "your reading place" }} over to the repaired one", 12.0, ui.FACE_REGULAR, p.mark) }
+            }
+            v.col("size", ui.Box { w: .Fixed { pt: 62.0 } }) { mut v => say(mut v, "t", size_text(b.size), 12.0, ui.FACE_REGULAR, p.muted) }
+            if spare is .Some(_) { button(p, mut v, "choose", "", "Choose", .Plain, !s.sending, .Hug, .Choose { path: own(b.path) }) }
+            else { button(p, mut v, "repair", "", "Repair", .Plain, free, .Hug, .Repair { path: own(b.path) }) }
+        }
+        rule(p, mut v, "rule")
+    }
+}
+
+fn read_text(b: Book) -> str { if b.read == 2 { "has your notes" } else if b.read == 1 { "has your reading place" } else { "" } }
+
+/// What happens to this copy in a clean-up, and why. The first part is true for the one that stays.
+fn fate(l: Library, i: u64) -> (bool, str) {
+    let read = read_text(l.books[i])
+    for c in l.copies {
+        if c.keep == i { return (true, if read.is_empty() { "Keep" } else { "Keep, $read" }) }
+        if c.extras.contains(i) { return (false, "Extra copy") }
+    }
+    (false, if read.is_empty() { "" } else { "H${read[1..read.len()]}" })
+}
+
+fn draw_copies(p: Look, s: State, l: Library, g: u64, mut v: ui.View<Msg>, h: f32, width: f32) {
+    let group = l.groups[g]
+    let first = l.books[group.books[0]]
+    let tone = if group.same { p.good } else { p.mark }
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(0.0, 12.0) })
+    let line = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+    let wide = width > 760.0
+    let name_w = width - 58.0 - 20.0 - 48.0 - 64.0 - 196.0 - (if wide { 142.0 } else { 0.0 }) - 48.0
+    v.col_ix(g, ui.Box { h: .Fixed { pt: h } }) { mut v =>
+        v.row("group", ui.Box { h: .Fill, gap: 14.0, style: pad }) { mut v =>
+            draw_thumb(s.pics, mut v, first, 44.0, 64.0)
+            v.col("copies", ui.Box { gap: 0.0 }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 10.0, style: line }) { mut v =>
+                    say_line(mut v, "title", cut("${cut(first.title, 60)}${if first.author.is_empty() { "" } else { "  ${first.author}" }}", (width / 11.0).to_u64()), 14.0, ui.FACE_SEMIBOLD, p.ink)
+                    icon(mut v, "icon", if group.same { "checkmark" } else { "square.on.square" }, 11.0, tone)
+                    say(mut v, "kind", if group.same { "Look identical" } else { "Different versions" }, 12.0, ui.FACE_MEDIUM, tone)
+                    if !group.same { link(p, mut v, "choose", "", "Choose", .Choose { path: own(first.path) }) }
+                }
+                for i in group.books {
+                    let b = l.books[i]
+                    let on = s.selected == b.path
+                    let st = v.style(ui.Style { bg: .Some(if on { p.raised } else { ui.Color.clear() }), hover_bg: .Some(if on { p.raised } else { p.panel }), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: COPY_H }, align: .Center, gap: 12.0, style: st }) { mut v =>
+                        v.col("format", ui.Box { w: .Fixed { pt: 36.0 } }) { mut v => say(mut v, "t", b.format, 11.0, ui.FACE_SEMIBOLD, format_color(p, b.format)) }
+                        say_line(mut v, "name", cut(b.name, std.num.max((name_w / 6.9).to_u64(), 12u64)), 13.0, ui.FACE_REGULAR, if on { p.ink } else { p.muted })
+                        let (keep, words) = fate(l, i)
+                        v.row("fate", ui.Box { w: .Fixed { pt: 196.0 }, justify: .End }) { mut v =>
+                            if keep {
+                                let chip = v.style(ui.Style { bg: .Some(p.line), radius: 6.0, pad: ui.Insets.xy(8.0, 3.0) })
+                                v.row("chip", ui.Box { w: .Hug, style: chip }) { mut v => say(mut v, "t", words, 11.0, ui.FACE_SEMIBOLD, p.good) }
+                            } else { v.row("plain", ui.Box { w: .Hug }) { mut v => say(mut v, "t", words, 12.0, ui.FACE_REGULAR, p.dim) } }
+                        }
+                        if wide { v.col("where", ui.Box { w: .Fixed { pt: 130.0 } }) { mut v => say_line(mut v, "t", cut(shelf_text(b), 19), 12.0, ui.FACE_REGULAR, p.muted) } }
+                        v.col("size", ui.Box { w: .Fixed { pt: 64.0 } }) { mut v => say(mut v, "t", size_text(b.size), 12.0, ui.FACE_REGULAR, p.muted) }
+                    }
+                    v.on_click(.Select { path: own(b.path) })
+                    v.describe(if on { ui.SELECTED } else { 0u8 }, b.name)
+                }
+            }
+        }
+        rule(p, mut v, "rule")
+    }
+}
+
+/// Where `draw_shelf` puts the scrolling books.
+pub fn shelf_id() -> ui.Id { ui.key("all").child("root").child("main").child("books") }
+
+fn draw_shelf(p: Look, s: State, l: Library, mut v: ui.View<Msg>) {
+    let width = shelf_w(s)
+    let rows = rows_of(s, l, width)
+    let above: f32 = 0.0
+    let below: f32 = 0.0
+    for r in rows { if !near(s, r, BEYOND) { if r.y < s.scroll { above += r.h } else { below += r.h } } }
+    v.scroll("books", ui.Box { h: .Fill }) { mut v =>
+        if above > 0.0 { v.rect("above", ui.Box { h: .Fixed { pt: above } }) }
+        for n in 0..rows.len() {
+            let r = rows[n]
+            if !near(s, r, BEYOND) { continue }
+            match r.kind {
+                .Head { text } => v.col_ix(2000000 + n, ui.Box { h: .Fixed { pt: r.h } }) { mut v =>
+                    if r.h > HEAD_H { v.rect("gap", ui.Box { h: .Fixed { pt: r.h - HEAD_H } }) }
+                    say(mut v, "t", text, 14.0, ui.FACE_SEMIBOLD, p.muted)
+                }
+                .Cards { from, to } => v.row_ix(1000000 + from, ui.Box { h: .Fixed { pt: r.h }, gap: CARD_GAP }) { mut v =>
+                    for k in from..to {
+                        let b = l.books[s.shown[k]]
+                        v.col_ix(k, ui.Box { w: .Fixed { pt: CARD_W }, gap: 7.0 }) { mut v => draw_card(p, s, mut v, k, b, is_on(s, b)) }
+                    }
+                }
+                .Line { at } => if s.filter is .Series { draw_part(p, s, l.books[s.shown[at]], mut v, at, width) } else { draw_line(p, s, l.books[s.shown[at]], mut v, at, width) }
+                .Set { at } => draw_set(p, s, l, mut v, at)
+                .Copies { group } => draw_copies(p, s, l, group, mut v, r.h, width)
+                .Gap { number } => v.col_ix(4000000 + n, ui.Box { h: .Fixed { pt: r.h } }) { mut v => draw_gap(p, mut v, number) }
+                .Gone { at } => draw_gone(p, s, s.gone[at], mut v, at, width)
+                .Wrong { at } => draw_wrong(p, s, l, at, mut v, width)
+                .Foot => v.col_ix(5000000, ui.Box { h: .Fixed { pt: r.h }, justify: .Center }) { mut v => say(mut v, "t", "“Put back” returns a book to the folder it came from, and moves its copy here to the Mac’s Bin. The bin moves only the copy.", 12.0, ui.FACE_REGULAR, p.dim) }
+            }
+        }
+        if below > 0.0 { v.rect("below", ui.Box { h: .Fixed { pt: below } }) }
+    }
+}

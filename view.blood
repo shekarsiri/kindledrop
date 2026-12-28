@@ -1,0 +1,1019 @@
+/// Draws the window around the books, which shelf.blood draws. The approved designs are
+/// design/kindledrop.fig and design/kindledrop-2.fig.
+namespace kindledrop_blood
+
+const SIDE_W: f32 = 248.0
+const PANEL_W: f32 = 300.0
+/// Cover typeface slots, filled by `use_fonts`.
+const COVER_BOLD: u8 = 16
+const COVER_PLAIN: u8 = 17
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+/// The colours of the window, dark or light.
+@derive(Copy) pub struct Look {
+    bg: ui.Color, panel: ui.Color, raised: ui.Color, hovered: ui.Color, line: ui.Color, edge: ui.Color
+    ink: ui.Color, muted: ui.Color, dim: ui.Color, good: ui.Color, bad: ui.Color
+    /// `mark` is for text and lines on the window; `fill` is the yellow behind dark text.
+    mark: ui.Color, fill: ui.Color, fill_hover: ui.Color, on_fill: ui.Color
+    danger: ui.Color, light: bool
+}
+
+pub fn look(light: bool) -> Look {
+    if light {
+        Look {
+            bg: rgb(0xF6F4EF), panel: rgb(0xECE9E1), raised: rgb(0xDFDBD1), hovered: rgb(0xD8D3C7), line: rgb(0xCFCABE), edge: rgb(0xBDB7A9)
+            ink: rgb(0x1F2224), muted: rgb(0x565C5E), dim: rgb(0x666C6E), good: rgb(0x2F7443), bad: rgb(0xA63D22)
+            mark: rgb(0x8A5A00), fill: rgb(0xF2C14E), fill_hover: rgb(0xE8B53C), on_fill: rgb(0x1B1607), danger: rgb(0xB4482F), light
+        }
+    } else {
+        Look {
+            bg: rgb(0x15171A), panel: rgb(0x1B1E22), raised: rgb(0x24282D), hovered: rgb(0x2A2F35), line: rgb(0x2E3338), edge: rgb(0x3A4046)
+            ink: rgb(0xECEAE4), muted: rgb(0xA3A8A8), dim: rgb(0x868C8F), good: rgb(0x7FBF8E), bad: rgb(0xE58A6F)
+            mark: rgb(0xF2C14E), fill: rgb(0xF2C14E), fill_hover: rgb(0xFFD26A), on_fill: rgb(0x1B1607), danger: rgb(0xB4482F), light
+        }
+    }
+}
+
+fn cover_color(n: u64) -> ui.Color {
+    let inks: [u32; 8] = [0x2F4B63, 0x6E2F31, 0x46593A, 0x4B3B5C, 0x9A5536, 0x28595A, 0x4E5A66, 0x94702A]
+    rgb(inks[n % 8])
+}
+
+fn format_color(p: Look, f: str) -> ui.Color {
+    if p.light {
+        if f == "PDF" { rgb(0xA8492C) } else if f == "EPUB" { rgb(0x2F6695) } else if f == "KFX" { rgb(0x6A549A) } else if f == "AZW3" { rgb(0x4C7437) } else { rgb(0x5E666D) }
+    } else if f == "PDF" { rgb(0xD07A5E) } else if f == "EPUB" { rgb(0x6A9BC4) } else if f == "KFX" { rgb(0x9C89C0) } else if f == "AZW3" { rgb(0x7FA36B) } else { rgb(0x8A9299) }
+}
+
+fn say(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+    v.text(key, s, st)
+}
+
+/// One line of text that is clipped, never wrapped into view.
+fn say_line(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col(key, ui.Box { h: .Fixed { pt: size * 1.25 }, style: clip }) { mut v => say(mut v, "t", s, size, face, color) }
+}
+
+fn icon(mut v: ui.View<Msg>, key: str, symbol: str, pt: f32, color: ui.Color) {
+    v.system_symbol(key, symbol, pt + 3.0, pt, 1, .Color { color })
+    v.decorative()
+}
+
+fn rule(p: Look, mut v: ui.View<Msg>, key: str) {
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.line) }) })
+}
+
+enum Tone { Main, Plain, Raised, Risky, Danger }
+
+fn button(p: Look, mut v: ui.View<Msg>, key: str, symbol: str, text: str, tone: Tone, enabled: bool, w: ui.Sizing, move msg: Msg) {
+    let (fill, over, fg) = match tone {
+        .Main => (p.fill, p.fill_hover, p.on_fill)
+        .Plain => (p.raised, p.line, p.ink)
+        .Raised => (p.line, p.edge, p.ink)
+        .Risky => (p.raised, p.line, p.bad)
+        .Danger => (p.danger, rgb(0xC9553A), rgb(0xFFFFFF))
+    }
+    let st = v.style(ui.Style { bg: .Some(fill), hover_bg: .Some(if enabled { over } else { fill }), radius: 8.0, pad: ui.Insets.xy(13.0, 8.0), opacity: if enabled { 1.0 } else { 0.45 } })
+    v.row(key, ui.Box { w, align: .Center, justify: .Center, gap: 7.0, style: st }) { mut v =>
+        if !symbol.is_empty() { icon(mut v, "icon", symbol, 12.0, fg) }
+        say(mut v, "text", text, 13.0, if tone is .Main | .Danger { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, fg)
+    }
+    if enabled { v.on_click(move msg) }
+}
+
+fn icon_button(p: Look, mut v: ui.View<Msg>, key: str, symbol: str, name: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if on { p.line } else { ui.Color.clear() }), hover_bg: .Some(p.line), radius: 7.0 })
+    v.row(key, ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        icon(mut v, "icon", symbol, 13.0, if on { p.ink } else { p.dim })
+    }
+    v.on_click(move msg)
+    v.describe(if on { ui.SELECTED } else { 0u8 }, name)
+}
+
+/// A small text button inside a line, like "Try again".
+fn link(p: Look, mut v: ui.View<Msg>, key: str, symbol: str, text: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(p.raised), hover_bg: .Some(p.line), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0) })
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 6.0, style: st }) { mut v =>
+        if !symbol.is_empty() { icon(mut v, "icon", symbol, 11.0, p.ink) }
+        say(mut v, "t", text, 12.0, ui.FACE_MEDIUM, p.ink)
+    }
+    v.on_click(move msg)
+}
+
+fn nav(p: Look, mut v: ui.View<Msg>, key: str, symbol: str, dot: Option<ui.Color>, text: str, n: u64, on: bool, move filter: Filter) {
+    let st = v.style(ui.Style { bg: .Some(if on { p.raised } else { ui.Color.clear() }), hover_bg: .Some(p.hovered), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0) })
+    v.row(key, ui.Box { align: .Center, gap: 10.0, style: st }) { mut v =>
+        v.row("lead", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center }) { mut v =>
+            if dot is .Some(c) {
+                let round = v.style(ui.Style { bg: .Some(c), radius: 4.0 })
+                v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: round })
+            } else { icon(mut v, "icon", symbol, 13.0, if on { p.ink } else { p.muted }) }
+        }
+        say_line(mut v, "text", text, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if on { p.ink } else { p.muted })
+        say(mut v, "n", count_text(n), 12.0, ui.FACE_REGULAR, p.dim)
+    }
+    v.on_click(.Show { filter })
+}
+
+/// A folder in the sidebar. The arrow opens it, and the rest shows its books.
+fn draw_folder(p: Look, s: State, mut v: ui.View<Msg>, f: Shelf) {
+    let on = if s.filter is .Folder { name } { name == f.name } else { false }
+    let deep = std.num.min(f.depth, 4u64).to_f32()
+    let st = v.style(ui.Style { bg: .Some(if on { p.raised } else { ui.Color.clear() }), hover_bg: .Some(p.hovered), radius: 7.0, pad: ui.Insets { left: 10.0 + deep * 18.0, top: 0.0, right: 10.0, bottom: 0.0 } })
+    v.row("in ${f.name}", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0, style: st }) { mut v =>
+        if f.kids {
+            let open = s.wide.contains(f.name)
+            v.row("arrow", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", if open { "chevron.down" } else { "chevron.right" }, 8.0, p.dim) }
+            v.on_click(.ToggleFolder { name: own(f.name) })
+            v.describe(if open { ui.SELECTED } else { 0u8 }, "Folders in ${shelf_name(f.name)}")
+        }
+        v.row("lead", ui.Box { w: .Fixed { pt: 18.0 }, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", "folder", 12.0, if on { p.ink } else { p.muted }) }
+        say_line(mut v, "text", cut(shelf_name(f.name), 24), 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if on { p.ink } else { p.muted })
+        say(mut v, "n", count_text(f.books), 12.0, ui.FACE_REGULAR, p.dim)
+    }
+    v.on_click(.Show { filter: .Folder { name: own(f.name) } })
+}
+
+/// Whether every folder around this one is open.
+fn in_view(s: State, l: Library, f: Shelf) -> bool {
+    for x in l.folders { if x.kids && x.depth < f.depth && f.name.starts_with("${x.name}/") && !s.wide.contains(x.name) { return false } }
+    true
+}
+
+fn meter(p: Look, l: Library, mut v: ui.View<Msg>) {
+    let width: f32 = 192.0
+    let track = v.style(ui.Style { bg: .Some(p.line), radius: 4.0, clip_children: true })
+    let used = if l.total > l.free { l.total - l.free } else { 0u64 }
+    v.row("meter", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 8.0 }, style: track }) { mut v =>
+        if l.total > 0 {
+            let per = width / l.total.to_f32()
+            for i in 0..l.formats.len() {
+                let part = v.style(ui.Style { bg: .Some(format_color(p, l.formats[i].name)) })
+                v.row_ix(i, ui.Box { w: .Fixed { pt: l.formats[i].bytes.to_f32() * per }, h: .Fill, style: part }) { mut v => }
+            }
+            let rest = v.style(ui.Style { bg: .Some(rgb(0x6B737A)) })
+            let other = if used > l.bytes { used - l.bytes } else { 0u64 }
+            v.rect("other", ui.Box { w: .Fixed { pt: other.to_f32() * per }, h: .Fill, style: rest })
+        }
+    }
+}
+
+/// The line at the bottom of the side bar: what the app is doing with the Kindle.
+fn status(s: State) -> str {
+    if s.reading { "Reading your Kindle…" }
+    else if !s.plugged { "Waiting for your Kindle" }
+    else if !s.trouble.is_empty() { "Unlock your Kindle to update" }
+    else if s.looking { "Getting covers, ${count_text(s.left.to_u64())} left" }
+    else if s.fresh { "Up to date" }
+    else { "Updating…" }
+}
+
+fn draw_side(p: Look, s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.panel), pad: ui.Insets.all(14.0) })
+    let card = v.style(ui.Style { bg: .Some(p.raised), radius: 10.0, pad: ui.Insets.all(14.0) })
+    v.col("side", ui.Box { w: .Fixed { pt: SIDE_W }, h: .Fill, gap: 18.0, style: st }) { mut v =>
+        v.col("device", ui.Box { gap: 9.0, style: card }) { mut v =>
+            v.row("name", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                icon(mut v, "icon", "ipad", 15.0, if s.plugged { p.ink } else { p.dim })
+                say(mut v, "t", if s.phase is .Ready { library } { own(library.model) } else { "Kindle" }, 14.0, ui.FACE_SEMIBOLD, p.ink)
+            }
+            match s.phase {
+                .Loading => say(mut v, "state", "Reading your books…", 12.0, ui.FACE_REGULAR, p.muted)
+                .Failed { .. } => say(mut v, "state", if s.plugged { "Not answering" } else { "Not connected" }, 12.0, ui.FACE_REGULAR, p.muted)
+                .Ready { library } => if s.plugged {
+                    meter(p, library, mut v)
+                    say(mut v, "free", "${size_text(library.free)} free of ${size_text(library.total)}", 12.0, ui.FACE_REGULAR, p.muted)
+                } else {
+                    say(mut v, "state", "Not connected", 12.0, ui.FACE_MEDIUM, p.mark)
+                    say(mut v, "when", "Books from ${library.read_text(library.today)}", 12.0, ui.FACE_REGULAR, p.muted)
+                }
+            }
+        }
+        if s.phase is .Ready { library } {
+            v.scroll("nav", ui.Box { h: .Fill, gap: 18.0 }) { mut v =>
+                v.col("top", ui.Box { gap: 2.0 }) { mut v =>
+                    nav(p, mut v, "all", "books.vertical", .None, "All books", library.books.len(), s.filter is .All, .All)
+                    nav(p, mut v, "month", "clock", .None, "Added this month", library.new, s.filter is .Month, .Month)
+                    if !library.sets.is_empty() { nav(p, mut v, "series", "square.stack", .None, "Series", library.sets.len(), s.filter is .Series, .Series) }
+                    if !library.groups.is_empty() { nav(p, mut v, "twice", "square.on.square", .None, "Duplicates", library.groups.len(), s.filter is .Twice, .Twice) }
+                    if !library.wrong.is_empty() { nav(p, mut v, "wrong", "bandage", .None, "Wrong file type", library.wrong.len(), s.filter is .Wrong, .Wrong) }
+                    if !s.gone.is_empty() || s.filter is .Deleted { nav(p, mut v, "gone", "trash", .None, "Deleted books", s.gone.len(), s.filter is .Deleted, .Deleted) }
+                }
+                v.col("formats", ui.Box { gap: 2.0 }) { mut v =>
+                    side_head(p, mut v, "Formats")
+                    for i in 0..library.formats.len() {
+                        let c = library.formats[i]
+                        let on = if s.filter is .Format { name } { name == c.name } else { false }
+                        nav(p, mut v, c.name, "", .Some(format_color(p, c.name)), c.name, c.books, on, .Format { name: own(c.name) })
+                    }
+                }
+                v.col("folders", ui.Box { gap: 2.0 }) { mut v =>
+                    side_head(p, mut v, "Folders")
+                    for f in library.folders { if in_view(s, library, f) { draw_folder(p, s, mut v, f) } }
+                    if library.outside > 0 { nav(p, mut v, "outside", "exclamationmark.triangle", .None, "Outside Documents", library.outside, s.filter is .Outside, .Outside) }
+                }
+            }
+        } else { v.space() }
+        let still = s.reading || s.sending || !s.plugged
+        let foot = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 7.0, hover_bg: .Some(if still { ui.Color.clear() } else { p.hovered }) })
+        v.row("foot", ui.Box { align: .Center, gap: 8.0, style: foot }) { mut v =>
+            icon(mut v, "icon", "arrow.clockwise", 11.0, p.dim)
+            say(mut v, "t", status(s), 12.0, ui.FACE_REGULAR, p.dim)
+        }
+        if !still { v.on_click(.Refresh) }
+    }
+}
+
+fn side_head(p: Look, mut v: ui.View<Msg>, text: str) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 4.0) })
+    v.row("head", ui.Box { style: st }) { mut v => say(mut v, "t", text, 12.0, ui.FACE_MEDIUM, p.dim) }
+}
+
+fn sort_name(x: Sort) -> str {
+    match x { .Newest => "Newest first", .Title => "By title", .Author => "By author", .Largest => "Largest first" }
+}
+
+/// The floating list under a button that offers choices.
+fn menu_style(p: Look) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.raised), border: .Some(p.edge), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(4.0)
+        overlay: true, blocks_input: false, shadow_blur: 14.0, shadow_dy: 6.0, shadow_alpha: 0.35
+    }
+}
+
+fn menu_item(p: Look, mut v: ui.View<Msg>, i: u64, text: str, on: bool, move msg: Msg) {
+    let item = v.style(ui.Style { bg: .Some(if on { p.line } else { p.raised }), hover_bg: .Some(p.edge), radius: 6.0, pad: ui.Insets.xy(8.0, 6.0) })
+    v.row_ix(i, ui.Box { style: item }) { mut v => say(mut v, "t", text, 13.0, ui.FACE_REGULAR, p.ink) }
+    v.on_click(move msg)
+}
+
+fn draw_sort(p: Look, s: State, mut v: ui.View<Msg>) {
+    let all: [Sort; 4] = [.Newest, .Title, .Author, .Largest]
+    let st = v.style(ui.Style { bg: .Some(p.raised), hover_bg: .Some(p.line), radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+    v.col("sort", ui.Box { w: .Fixed { pt: 140.0 }, h: .Fixed { pt: 34.0 }, gap: 4.0 }) { mut v =>
+        v.row("now", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, style: st }) { mut v =>
+            say(mut v, "t", sort_name(s.sort), 13.0, ui.FACE_REGULAR, p.ink)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            icon(mut v, "icon", "chevron.down", 10.0, p.dim)
+        }
+        v.on_click(.ToggleSort)
+        if s.sort_open {
+            v.col("menu", ui.Box { style: v.style(menu_style(p)) }) { mut v =>
+                for i in 0..all.len() { menu_item(p, mut v, i, sort_name(all[i]), all[i] == s.sort, .Order { sort: all[i] }) }
+            }
+        }
+    }
+}
+
+fn title_of(s: State) -> str {
+    if !s.query.trim().is_empty() { return "Results for “${cut(s.query.trim(), 40)}”" }
+    match s.filter {
+        .All => "All books"
+        .Month => "Added this month"
+        .Series => "Series"
+        .Twice => "Duplicates"
+        .Wrong => "Wrong file type"
+        .Deleted => "Deleted books"
+        .Outside => "Outside Documents"
+        .Format { name } => "$name books"
+        .Folder { name } => shelf_name(name)
+    }
+}
+
+fn subtitle(s: State, l: Library) -> str {
+    if s.marking {
+        let unseen = s.unseen()
+        if unseen > 0 { return "${books_text(s.marked.len())} selected, ${count_text(unseen)} of them not on this page" }
+        return "${count_text(s.marked.len())} of ${books_text(s.shown.len())} selected"
+    }
+    if s.filter is .Wrong {
+        return if l.wrong.is_empty() { "Every book has the right ending in its name." } else { "${books_text(l.wrong.len())} ${if l.wrong.len() == 1 { "has" } else { "have" }} the wrong ending in ${if l.wrong.len() == 1 { "its" } else { "their" }} name, so the Kindle opens ${if l.wrong.len() == 1 { "it" } else { "them" }} as plain text." }
+    }
+    if s.filter is .Deleted {
+        let bytes: u64 = 0
+        for d in s.gone { bytes += d.book.size }
+        return if s.gone.is_empty() { "Books you delete are kept here, on this Mac." } else { "${books_text(s.gone.len())}, ${size_text(bytes)} on this Mac. ${if s.gone.len() == 1 { "It is" } else { "They are" }} no longer on your Kindle." }
+    }
+    if s.filter is .Twice {
+        return if l.groups.len() == 1 { "1 book is here more than once, or in different versions." } else { "${books_text(l.groups.len())} are here more than once, or in different versions." }
+    }
+    if s.filter is .Series {
+        if !s.query.trim().is_empty() { return "${books_text(s.shown.len())} in ${s.sets.len()} series" }
+        let n: u64 = 0
+        for x in l.sets { n += x.books.len() }
+        return "${l.sets.len()} series with ${count_text(n)} different books. Extra copies are counted once."
+    }
+    let count = if s.shown.is_empty() { "0 books" } else { "${books_text(s.shown.len())}, ${size_text(s.shown_bytes)}" }
+    if s.filter is .Outside { "$count. The Kindle doesn’t show these." } else { count }
+}
+
+fn draw_top(p: Look, s: State, l: Library, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+        v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+            say_line(mut v, "title", title_of(s), 22.0, ui.FACE_SEMIBOLD, p.ink)
+            say(mut v, "count", subtitle(s, l), 13.0, ui.FACE_REGULAR, p.muted)
+        }
+        if s.marking {
+            button(p, mut v, "every", "", if all_marked(s) { "Select none" } else { "Select all" }, .Plain, !s.shown.is_empty(), .Hug, .MarkAll)
+            button(p, mut v, "stop", "", "Done", .Plain, true, .Hug, .StopMarking)
+        } else if s.filter is .Deleted {
+            if !s.gone.is_empty() {
+                button(p, mut v, "finder", "", "Show in Finder", .Plain, true, .Hug, .ShowDeleted)
+                button(p, mut v, "back", "", "Put all back", .Plain, s.usable() && idle(s), .Hug, .BringAllBack)
+            }
+        } else {
+            if !own_page(s.filter) && !s.shown.is_empty() { button(p, mut v, "select", "", "Select", .Plain, !s.sending, .Hug, .StartMarking) }
+            button(p, mut v, "send", "arrow.up", "Send books", .Main, s.usable(), .Hug, .PickBooks)
+        }
+    }
+    if own_page(s.filter) { return }
+    let field = v.style(ui.Style {
+        bg: .Some(p.panel), border: .Some(if s.query.is_empty() { p.line } else { p.mark }), border_w: 1.0, radius: 8.0
+        pad: ui.Insets { left: 34.0, top: 8.0, right: 36.0, bottom: 8.0 }, color: .Some(if s.query.is_empty() { p.muted } else { p.ink }), font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    let pair = v.style(ui.Style { bg: .Some(p.raised), radius: 9.0, pad: ui.Insets.all(2.0) })
+    v.row("tools", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.stack("find", ui.Box { h: .Fixed { pt: 34.0 } }) { mut v =>
+            v.field(SEARCH, "Search title, author or format", s.query, ui.FieldSpec { style: field }, { move text => .Search { text } })
+            v.row("glass", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                icon(mut v, "icon", "magnifyingglass", 13.0, if s.query.is_empty() { p.dim } else { p.mark })
+            }
+            let end = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+            v.row("end", ui.Box { h: .Fill, align: .Center, justify: .End, style: end }) { mut v =>
+                if s.query.is_empty() { say(mut v, "key", "⌘F", 12.0, ui.FACE_REGULAR, p.dim) }
+                else {
+                    v.row("clear", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", "xmark", 11.0, p.muted) }
+                    v.on_click(.Search { text: "" })
+                    v.describe(0u8, "Clear search")
+                }
+            }
+        }
+        if s.filter is .Series {
+            let all = s.open.len() < l.sets.len()
+            if s.query.trim().is_empty() { button(p, mut v, "open", "", if all { "Open all" } else { "Close all" }, .Plain, true, .Hug, .OpenAll { on: all }) }
+        } else { draw_sort(p, s, mut v) }
+        v.row("layout", ui.Box { w: .Hug, gap: 2.0, style: pair }) { mut v =>
+            icon_button(p, mut v, "grid", "square.grid.2x2", "Covers", !s.list, .Layout { list: false })
+            icon_button(p, mut v, "list", "list.bullet", "List", s.list, .Layout { list: true })
+        }
+    }
+}
+
+fn fact(p: Look, mut v: ui.View<Msg>, name: str, value: str) {
+    v.row(name, ui.Box { gap: 8.0 }) { mut v =>
+        v.col("k", ui.Box { w: .Fixed { pt: 64.0 } }) { mut v => say(mut v, "t", name, 13.0, ui.FACE_REGULAR, p.muted) }
+        v.col("v", ui.Box {}) { mut v => say(mut v, "t", value, 13.0, ui.FACE_REGULAR, p.ink) }
+    }
+}
+
+fn draw_work(p: Look, w: Work, mut v: ui.View<Msg>) {
+    say(mut v, "what", "${if w.delete { "Deleting" } else { "Saving" }} “${cut(w.title, 34)}”", 13.0, ui.FACE_MEDIUM, p.ink)
+    bar(p, mut v, "bar", 252.0, 6.0, percent(w.got, w.size))
+    say(mut v, "how", if !w.started { "Waiting for the Kindle…" } else if w.step.is_empty() { "Copying to this Mac, ${percent(w.got, w.size)}%" } else { own(w.step) }, 12.0, ui.FACE_REGULAR, p.muted)
+}
+
+/// One version of a book, to pick as the one that stays.
+fn draw_version(p: Look, mut v: ui.View<Msg>, i: u64, b: Book, on: bool) {
+    let card = v.style(ui.Style { bg: .Some(p.raised), hover_bg: .Some(p.line), border: .Some(if on { p.mark } else { p.raised }), border_w: 1.0, radius: 9.0, pad: ui.Insets.all(12.0) })
+    let ring = v.style(ui.Style { border: .Some(if on { p.mark } else { p.dim }), border_w: if on { 5.0 } else { 2.0 }, radius: 8.0 })
+    v.row_ix(i, ui.Box { gap: 11.0, style: card }) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: ring })
+        v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("facts", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                say(mut v, "format", b.format, 11.0, ui.FACE_SEMIBOLD, format_color(p, b.format))
+                say_line(mut v, "size", cut("${size_text(b.size)}, ${shelf_text(b)}", 27), 12.0, ui.FACE_REGULAR, p.muted)
+            }
+            say(mut v, "name", cut(b.name, 80), 13.0, ui.FACE_MEDIUM, if on { p.ink } else { p.muted })
+            if b.read > 0 { say(mut v, "read", "H${read_text(b)[1..read_text(b).len()]}", 12.0, ui.FACE_MEDIUM, p.good) }
+            if b.outside { say(mut v, "hidden", "The Kindle doesn’t show this one", 12.0, ui.FACE_REGULAR, p.mark) }
+        }
+    }
+    v.on_click(.Keep { path: own(b.path) })
+    v.describe(if on { ui.SELECTED } else { 0u8 }, b.name)
+}
+
+fn draw_choose(p: Look, s: State, l: Library, g: u64, mut v: ui.View<Msg>) {
+    let books = l.groups[g].books
+    let others = books.len() - 1
+    let loses = false
+    for i in books { if l.books[i].path != s.keep && l.books[i].read > 0 { loses = true } }
+    let first = l.books[books[0]]
+    v.scroll("versions", ui.Box { h: .Fill, gap: 18.0 }) { mut v =>
+        draw_cover(p, s.pics, mut v, first, 112.0, 161.0, 13.0, .Card)
+        v.col("ask", ui.Box { gap: 4.0 }) { mut v =>
+            say(mut v, "t", "Which one do you want to keep?", 17.0, ui.FACE_SEMIBOLD, p.ink)
+            say(mut v, "book", cut("${first.title}${if first.author.is_empty() { "" } else { ", ${first.author}" }}", 90), 13.0, ui.FACE_REGULAR, p.muted)
+        }
+        v.col("all", ui.Box { gap: 8.0 }) { mut v => for i in books { draw_version(p, mut v, i, l.books[i], l.books[i].path == s.keep) } }
+    }
+    v.col("actions", ui.Box { gap: 8.0 }) { mut v =>
+        if s.work is .Some(w) { draw_work(p, w, mut v) } else {
+            if !s.traced && s.usable() { say(mut v, "unknown", if s.sure() { "KindleDrop couldn’t check which versions have your reading place or notes." } else { "Checking which versions you’ve read…" }, 12.0, ui.FACE_MEDIUM, p.mark) }
+            if loses { say(mut v, "loses", "A version you’d delete has your reading place or notes. They won’t appear in the one you keep.", 12.0, ui.FACE_MEDIUM, p.mark) }
+            say(mut v, "how", if others == 1 { "The other version is saved on this Mac first, then deleted from the Kindle. You can put it back." } else { "The other $others are saved on this Mac first, then deleted from the Kindle." }, 12.0, ui.FACE_REGULAR, p.muted)
+            button(p, mut v, "keep", "checkmark", if others == 1 { "Keep this one, delete the other" } else { "Keep this one, delete $others" }, .Main, s.usable() && idle(s) && s.sure(), .Fill, .KeepOnly)
+            button(p, mut v, "both", "", if others == 1 { "Keep both" } else { "Keep all" }, .Plain, true, .Fill, .KeepBoth)
+        }
+    }
+}
+
+fn draw_details(p: Look, s: State, l: Library, i: u64, mut v: ui.View<Msg>) {
+    let b = l.books[i]
+    let there = b.outside && shown_elsewhere(l, i)
+    v.scroll("details", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+        draw_cover(p, s.pics, mut v, b, 168.0, 242.0, 20.0, .Panel)
+        v.col("names", ui.Box { gap: 4.0 }) { mut v =>
+            say(mut v, "title", b.title, 17.0, ui.FACE_SEMIBOLD, p.ink)
+            if !b.author.is_empty() { say(mut v, "author", b.author, 14.0, ui.FACE_REGULAR, p.muted) }
+        }
+        v.col("facts", ui.Box { gap: 9.0 }) { mut v =>
+            if !b.series.is_empty() { fact(p, mut v, "Series", if b.number > 0 { "${b.series}, book ${b.number}" } else { own(b.series) }) }
+            fact(p, mut v, "Format", b.format)
+            fact(p, mut v, "Size", size_text(b.size))
+            fact(p, mut v, "Added", day_text(b.day))
+            fact(p, mut v, "Folder", folder_text(b))
+        }
+        if b.pending { say(mut v, "hidden", "Moving this book to ${shelf_name(shelf_of(b.goes))} stopped part way. Move it again to finish; nothing was lost.", 12.0, ui.FACE_REGULAR, p.mark) }
+        else if b.outside { say(mut v, "hidden", if there { "The Kindle doesn’t show this copy, but it shows another copy that is in its documents folder." } else { "The Kindle doesn’t show this book, because it is outside its documents folder." }, 12.0, ui.FACE_REGULAR, if there { p.muted } else { p.mark }) }
+        v.col("file", ui.Box { gap: 4.0 }) { mut v =>
+            say(mut v, "k", "File name", 12.0, ui.FACE_MEDIUM, p.dim)
+            say(mut v, "v", b.name, 12.0, ui.FACE_REGULAR, p.muted)
+        }
+    }
+    let free = s.usable() && idle(s)
+    v.col("actions", ui.Box { gap: 8.0 }) { mut v =>
+        if s.work is .Some(w) { draw_work(p, w, mut v) } else {
+            if b.pending || (b.outside && !there) { button(p, mut v, "move", "folder", if b.pending { "Finish moving" } else { "Make readable on Kindle" }, .Main, free, .Fill, .MoveOne) }
+            button(p, mut v, "save", "square.and.arrow.down", "Save a copy to this Mac", .Plain, free, .Fill, .SaveCopy)
+            button(p, mut v, "delete", "trash", "Delete from Kindle", .Risky, free, .Fill, .AskDelete)
+        }
+    }
+}
+
+fn job_text(j: Job) -> str {
+    match j.state {
+        .Waiting => "Waiting"
+        .Copying { sent } if j.kind is .Clean => "Comparing, ${percent(sent, j.size)}%"
+        .Done if j.kind is .Clean => own(j.note)
+        .Copying { sent } if j.kind is .Move => if sent * 2 < j.size { "Copying, ${percent(sent, j.size)}%" } else { "Comparing the copy, ${percent(sent, j.size)}%" }
+        .Done if j.kind is .Move => if lower(j.folder) == "documents" { "Moved out of its folder" } else { "Moved to ${shelf_name(shelf_of(j.folder))}" }
+        .Copying { sent } if !(j.kind is .Send) => "Copying to this Mac, ${percent(sent, j.size)}%"
+        .Checking if j.kind is .Repair && j.step == 1 => "Sending it with the right name…"
+        .Checking if j.kind is .Repair && j.step == 2 => "Removing the old one…"
+        .Done if j.kind is .Delete => "Deleted, with a copy on this Mac"
+        .Done if j.kind is .Save => "Saved as ${file_name(j.note)}"
+        .Done if j.kind is .Repair => "Now ${j.rename}"
+        .Copying { sent } => "Copying, ${percent(sent, j.size)}%"
+        .Checking => "Checking the copy…"
+        .Done => "On your Kindle, checked"
+        .Skipped { why } => own(why)
+        .Failed { why, .. } => own(why)
+    }
+}
+
+pub fn percent(part: u64, whole: u64) -> u64 { if whole == 0 { 0 } else { std.num.min(part, whole) * 100 / whole } }
+
+fn bar(p: Look, mut v: ui.View<Msg>, key: str, width: f32, height: f32, pct: u64) {
+    let track = v.style(ui.Style { bg: .Some(p.line), radius: height / 2.0 })
+    let fill = v.style(ui.Style { bg: .Some(p.mark), radius: height / 2.0 })
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: track }) { mut v =>
+        v.rect("fill", ui.Box { w: .Fixed { pt: width * pct.to_f32() / 100.0 }, h: .Fill, style: fill })
+    }
+}
+
+/// Bytes done and in all, counting only the books that are really being copied.
+pub fn State.progress(s: State) -> (u64, u64) {
+    let done: u64 = 0
+    let all: u64 = 0
+    for j in s.jobs {
+        match j.state {
+            .Skipped { .. } => {}
+            .Failed { .. } => {}
+            .Waiting => all += j.size
+            .Copying { sent } => { all += j.size; done += std.num.min(sent, j.size) }
+            .Checking => { all += j.size; done += j.size }
+            .Done => { all += j.size; done += j.size }
+        }
+    }
+    (done, all)
+}
+
+fn clean_jobs(s: State) -> (u64, u64) {
+    let all: u64 = 0
+    let done: u64 = 0
+    for j in s.jobs { if j.kind is .Clean { all += 1; if !(j.state is .Waiting | .Copying { .. }) { done += 1 } } }
+    (done, all)
+}
+
+fn clean_title(s: State) -> str {
+    if s.sending { let (_done, all) = clean_jobs(s); return "Cleaning up ${books_text(all)}" }
+    if s.removed == 0 { "No copies deleted" } else { "${extras_text(s.removed)} deleted" }
+}
+
+fn move_title(s: State) -> str {
+    let all = s.jobs.len()
+    if s.sending { return "Moving ${books_text(all)}" }
+    let moved = s.count({ j => j is .Done })
+    if moved == all { "${books_text(moved)} moved" } else { "${count_text(moved)} moved, ${count_text(all - moved)} not moved" }
+}
+
+/// Which jobs the panel lists. A long move shows what failed, the last few done, and what is next.
+fn listed(s: State) -> Vec<u64> {
+    let all: Vec<u64> = [i for i in 0..s.jobs.len()]
+    if s.run() is .Send || all.len() <= 30 { return all }
+    let done: Vec<u64> = [i for i in all if s.jobs[i].state is .Done]
+    let recent = if s.sending { 2u64 } else { 20u64 }
+    let first = if done.len() > recent { done[done.len() - recent] } else { 0u64 }
+    let next: u64 = 0
+    let out: Vec<u64> = []
+    for i in all {
+        match s.jobs[i].state {
+            .Failed { .. } => out.push(i)
+            .Copying { .. } => out.push(i)
+            .Skipped { .. } if !s.jobs[i].note.is_empty() => out.push(i)
+            .Done => if i >= first { out.push(i) }
+            _ => { if next < 20 { out.push(i) }; next += 1 }
+        }
+    }
+    out
+}
+
+fn send_title(s: State) -> str {
+    if s.cleans() { return clean_title(s) }
+    if s.moves() { return move_title(s) }
+    if s.run() is .Delete | .Save | .Repair {
+        let all = s.jobs.len()
+        let done = s.count({ j => j is .Done })
+        let (doing, did) = match s.run() { .Delete => ("Deleting", "deleted"), .Save => ("Saving", "saved"), _ => ("Repairing", "repaired") }
+        return if s.sending { "$doing ${books_text(all)}" } else if done == all { "${books_text(done)} $did" } else { "${count_text(done)} $did, ${count_text(all - done)} not" }
+    }
+    if s.sending {
+        let n = s.count({ j => !(j is .Skipped { .. }) })
+        return "Sending ${books_text(n)}"
+    }
+    let sent = s.count({ j => j is .Done })
+    let failed = s.count({ j => j is .Failed { .. } })
+    if failed > 0 { "$sent sent, $failed not sent" } else if sent == 0 { "Nothing new to send" } else { "${books_text(sent)} sent" }
+}
+
+fn dest_name(folder: str) -> str { if folder.is_empty() { "No folder" } else { way_text(folder) } }
+
+/// Which folder the books still waiting go to.
+fn draw_dest(p: Look, s: State, l: Library, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.raised), hover_bg: .Some(p.line), radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+    v.col("dest", ui.Box { h: .Fixed { pt: 56.0 }, gap: 6.0 }) { mut v =>
+        say(mut v, "k", "Send to", 12.0, ui.FACE_MEDIUM, p.dim)
+        v.row("now", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
+            icon(mut v, "icon", "folder", 12.0, p.muted)
+            say_line(mut v, "t", dest_name(s.dest), 13.0, ui.FACE_REGULAR, p.ink)
+            icon(mut v, "down", "chevron.down", 10.0, p.dim)
+        }
+        v.on_click(.ToggleDest)
+        if s.dest_open {
+            v.col("menu", ui.Box { style: v.style(menu_style(p)) }) { mut v =>
+                let listed = false
+                for i in 0..std.num.min(l.folders.len(), 14u64) {
+                    let name = l.folders[i].name
+                    if name == "Downloads" { listed = true }
+                    menu_item(p, mut v, i, cut(dest_name(name), 30), name == s.dest, .Dest { folder: own(name) })
+                }
+                if !listed { menu_item(p, mut v, 100, "Downloads", s.dest == "Downloads", .Dest { folder: "Downloads" }) }
+            }
+        }
+    }
+}
+
+fn draw_sending(p: Look, s: State, l: Library, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { align: .Center }) { mut v =>
+        v.col("t", ui.Box {}) { mut v => say(mut v, "t", send_title(s), 17.0, ui.FACE_SEMIBOLD, p.ink) }
+        if !s.sending { icon_button(p, mut v, "close", "xmark", "Close", false, .CloseSending) }
+    }
+    if s.sending {
+        let (done, all) = s.progress()
+        if s.jobs[0].folder.is_empty() && s.run() is .Send { draw_dest(p, s, l, mut v) }
+        v.col("total", ui.Box { gap: 8.0 }) { mut v =>
+            bar(p, mut v, "bar", 252.0, 8.0, percent(done, all))
+            let (cleaned, books) = clean_jobs(s)
+            say(mut v, "t", if s.cleans() { "${count_text(cleaned)} of ${books_text(books)}, ${size_text(s.freed)} freed" } else if !(s.run() is .Send) { "${count_text(s.count({ j => j is .Done }))} of ${books_text(s.jobs.len())}, ${size_text(done)} of ${size_text(all)}" } else { "${size_text(done)} of ${size_text(all)}" }, 12.0, ui.FACE_REGULAR, p.muted)
+        }
+    }
+    else if s.cleans() && s.freed > 0 { say(mut v, "freed", "${size_text(s.freed)} freed on your Kindle", 12.0, ui.FACE_REGULAR, p.muted) }
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(0.0, 12.0) })
+    v.scroll("jobs", ui.Box { h: .Fill }) { mut v =>
+        let some = listed(s)
+        for i in some {
+            let j = s.jobs[i]
+            v.row_ix(i, ui.Box { gap: 12.0, style: pad }) { mut v =>
+                let face = match j.state {
+                    .Waiting => ("clock", p.dim, p.muted)
+                    .Copying { .. } => ("arrow.up", p.mark, p.muted)
+                    .Checking => ("magnifyingglass", p.mark, p.muted)
+                    .Done => ("checkmark", p.good, p.good)
+                    .Skipped { .. } => ("minus", p.dim, p.muted)
+                    .Failed { .. } => ("exclamationmark.triangle", p.bad, p.bad)
+                }
+                icon(mut v, "icon", face.0, 13.0, face.1)
+                v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                    say(mut v, "title", cut(j.title, 60), 13.0, ui.FACE_MEDIUM, if j.state is .Waiting | .Skipped { .. } { p.muted } else { p.ink })
+                    say(mut v, "state", job_text(j), 12.0, ui.FACE_REGULAR, face.2)
+                    if j.state is .Copying { sent } { bar(p, mut v, "bar", 222.0, 4.0, percent(sent, j.size)) }
+                    if j.state is .Failed { again, .. } && again && s.usable() { link(p, mut v, "again", "arrow.clockwise", "Try again", .Again { job: i }) }
+                }
+            }
+            rule(p, mut v, "rule $i")
+        }
+        if some.len() < s.jobs.len() { v.col("more", ui.Box { style: pad }) { mut v => say(mut v, "t", "${books_text(s.jobs.len() - some.len())} not listed here", 12.0, ui.FACE_REGULAR, p.dim) } }
+    }
+    if s.sending { button(p, mut v, "stop", "", if s.stopping { "Stopping after this book…" } else { "Stop after this book" }, .Plain, !s.stopping, .Fill, .StopSending) }
+    else { button(p, mut v, "done", "", "Done", .Plain, true, .Fill, .CloseSending) }
+}
+
+fn draw_message(p: Look, s: State, mut v: ui.View<Msg>) {
+    v.col("message", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 16.0 }) { mut v =>
+        if s.phase is .Failed { why } {
+            icon(mut v, "icon", "ipad", 40.0, p.mark)
+            say(mut v, "title", if s.plugged { "Unlock your Kindle" } else { "Connect your Kindle" }, 22.0, ui.FACE_SEMIBOLD, p.ink)
+            let st = v.style(ui.Style { font: ui.Font { align: .Center, ..ui.Font.sized(14.0, ui.FACE_REGULAR) }, color: .Some(p.muted) })
+            v.col("why", ui.Box { w: .Fixed { pt: 380.0 } }) { mut v => v.text_box("t", "$why It’s picked up by itself.", .Fill, .Hug, st) }
+            if s.plugged { button(p, mut v, "again", "arrow.clockwise", "Try again", .Main, true, .Hug, .Refresh) }
+        } else {
+            ui.kit.spinner(mut v, "busy", 26.0, p.mark)
+            say(mut v, "title", "Reading your Kindle…", 17.0, ui.FACE_SEMIBOLD, p.ink)
+            say(mut v, "why", "This takes about 10 seconds the first time.", 13.0, ui.FACE_REGULAR, p.muted)
+        }
+    }
+}
+
+fn draw_empty(p: Look, s: State, mut v: ui.View<Msg>) {
+    v.col("empty", ui.Box { gap: 6.0 }) { mut v =>
+        say(mut v, "t", if s.filter is .Twice { "No duplicates" } else if s.filter is .Deleted { "No deleted books" } else if s.filter is .Wrong { "Nothing to repair" } else { "No books here" }, 15.0, ui.FACE_SEMIBOLD, p.ink)
+        say(mut v, "why", if s.query.is_empty() { "Pick another shelf on the left, or send some books." } else { "Try fewer or shorter words, or press Escape to clear the search." }, 13.0, ui.FACE_REGULAR, p.muted)
+    }
+}
+
+fn draw_unplugged(p: Look, s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.raised), radius: 9.0, pad: ui.Insets.xy(14.0, 10.0) })
+    v.row("unplugged", ui.Box { align: .Center, gap: 10.0, style: st }) { mut v =>
+        icon(mut v, "icon", "ipad", 13.0, p.mark)
+        say(mut v, "t", "Plug in your Kindle and unlock it to send, save or delete books. It’s picked up by itself.", 13.0, ui.FACE_REGULAR, p.ink)
+    }
+}
+
+/// Covers the whole window and takes every click.
+fn scrim(mut v: ui.View<Msg>, alpha: f32) -> ui.StyleId { v.style(ui.Style { bg: .Some(rgb(0x08090A).with_alpha(alpha)), overlay: true, blocks_input: true }) }
+
+fn card_style(p: Look) -> ui.Style {
+    ui.Style { bg: .Some(p.raised), border: .Some(p.edge), border_w: 1.0, radius: 14.0, pad: ui.Insets.all(24.0), shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: 0.4 }
+}
+
+/// "“Dune” has", "“Dune” and “Emma” have", or "“Dune” and 3 other books have".
+fn who_has(l: Library, books: Vec<u64>) -> str {
+    let first = "“${cut(l.books[books[0]].title, 40)}”"
+    if books.len() == 1 { return "$first has" }
+    if books.len() == 2 { return "$first and “${cut(l.books[books[1]].title, 40)}” have" }
+    "$first and ${books.len() - 1} other books have"
+}
+
+/// Your place, your notes, or both, of these books.
+fn what_read(l: Library, books: Vec<u64>) -> str {
+    let place = false
+    let notes = false
+    for i in books { if l.books[i].read == 2 { notes = true } else { place = true } }
+    if place && notes { "your reading place or notes" } else if notes { "your handwritten notes" } else { "your reading place" }
+}
+
+/// A line with a warning sign.
+fn warn(p: Look, mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    let strong = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(color) })
+    v.row(key, ui.Box { align: .Start, gap: 9.0 }) { mut v =>
+        icon(mut v, "icon", "exclamationmark.triangle", 13.0, p.mark)
+        v.text_box("t", text, .Fill, .Hug, strong)
+    }
+}
+
+/// These books, as far as they are still on the list.
+fn places(l: Library, paths: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in paths { if find_book(l, x) is .Some(i) { out.push(i) } }
+    out
+}
+
+fn draw_ask_delete(p: Look, s: State, l: Library, paths: Vec<str>, mut v: ui.View<Msg>) {
+    let books = places(l, paths)
+    if books.is_empty() { return }
+    let one = books.len() == 1
+    let read: Vec<u64> = [i for i in books if l.books[i].read > 0]
+    let dim = scrim(mut v, 0.55)
+    let card = v.style(card_style(p))
+    let words = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+    let small = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    v.col("confirm", ui.Box { h: .Fill, align: .Center, justify: .Center, style: dim }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 460.0 }, gap: 16.0, style: card }) { mut v =>
+            v.text_box("title", if one { "Delete “${cut(l.books[books[0]].title, 90)}” from your Kindle?" } else { "Delete ${books_text(books.len())} from your Kindle?" }, .Fill, .Hug, words)
+            v.text_box("why", if one { "KindleDrop first saves a copy on this Mac and checks it. You can put the book back from Deleted books." } else { "KindleDrop first saves a copy of each book on this Mac and checks it. You can put them back from Deleted books." }, .Fill, .Hug, small)
+            if !read.is_empty() { warn(p, mut v, "read", "${who_has(l, read)} ${what_read(l, read)}.", p.ink) }
+            else if !one && !s.traced { warn(p, mut v, "read", if s.sure() { "KindleDrop couldn’t check which of these have your reading place or notes." } else { "Checking which of these you’ve read…" }, p.mark) }
+            v.row("choices", ui.Box { justify: .End, gap: 10.0 }) { mut v =>
+                button(p, mut v, "keep", "", if one { "Keep it" } else { "Keep them" }, .Raised, true, .Hug, .KeepIt)
+                button(p, mut v, "delete", "", if one { "Save a copy and delete" } else { "Save copies and delete" }, .Danger, one || s.sure(), .Hug, .Delete)
+            }
+        }
+    }
+}
+
+/// One folder to pick in the move question. `here` is where every one of the books is now.
+fn draw_pick(p: Look, mut v: ui.View<Msg>, i: u64, f: Shelf, on: bool, here: bool) {
+    let deep = std.num.min(f.depth, 4u64).to_f32()
+    let st = v.style(ui.Style { bg: .Some(if on { p.line } else { ui.Color.clear() }), hover_bg: .Some(if here { ui.Color.clear() } else { p.line }), radius: 7.0, pad: ui.Insets { left: 12.0 + deep * 22.0, top: 0.0, right: 12.0, bottom: 0.0 } })
+    v.row_ix(i, ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0, style: st }) { mut v =>
+        icon(mut v, "icon", "folder", 12.0, if on { p.mark } else { p.muted })
+        say_line(mut v, "t", cut(shelf_name(f.name), 40), 13.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if here { p.dim } else { p.ink })
+        say(mut v, "n", if here { "here now" } else { count_text(f.here) }, 12.0, ui.FACE_REGULAR, p.dim)
+        if on { icon(mut v, "tick", "checkmark", 11.0, p.mark) }
+    }
+    if !here { v.on_click(.ToFolder { folder: own(f.name) }) }
+    v.describe(if on { ui.SELECTED } else { 0u8 }, shelf_name(f.name))
+}
+
+fn draw_ask_folder(p: Look, s: State, l: Library, paths: Vec<str>, mut v: ui.View<Msg>) {
+    let books = places(l, paths)
+    if books.is_empty() { return }
+    let stay: Vec<u64> = [i for i in books if must_stay(l.books[i])]
+    let target = s.target()
+    let n = if target is .Some(folder) { can_go(l, paths, folder).len() } else { books.len() - stay.len() }
+    let already = books.len() - stay.len() - n
+    // The folder all of them are in, if it is one.
+    let same = true
+    let first = l.books[books[0]]
+    for i in books { if l.books[i].outside || l.books[i].folder != first.folder { same = false } }
+    let dim = scrim(mut v, 0.55)
+    let card = v.style(card_style(p))
+    let words = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+    let small = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let box = v.style(ui.Style { bg: .Some(p.panel), radius: 10.0, pad: ui.Insets.all(6.0) })
+    let shelves: Vec<Shelf> = [f.clone() for f in l.folders]
+    if shelves.is_empty() || !shelves[shelves.len() - 1].name.is_empty() { shelves.push(Shelf { name: "", depth: 0, books: 0, here: 0 }) }
+    let tall = std.num.min(shelves.len().to_f32() * 34.0, 272.0)
+    v.col("confirm", ui.Box { h: .Fill, align: .Center, justify: .Center, style: dim }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 480.0 }, gap: 15.0, style: card }) { mut v =>
+            v.text_box("title", "Move ${books_text(books.len())} to", .Fill, .Hug, words)
+            v.col("folders", ui.Box { style: box }) { mut v =>
+                v.scroll("list", ui.Box { h: .Fixed { pt: tall } }) { mut v =>
+                    for i in 0..shelves.len() {
+                        let on = if !s.naming && s.to is .Some(x) { x == shelves[i].name } else { false }
+                        draw_pick(p, mut v, i, shelves[i], on, same && !first.outside && first.folder == shelves[i].name)
+                    }
+                }
+                if s.naming {
+                    let good = s.new_name.trim().is_empty() || is_folder_name(s.new_name)
+                    let field = v.style(ui.Style { bg: .Some(p.bg), border: .Some(if good { p.mark } else { p.bad }), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 8.0), color: .Some(p.ink), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+                    v.col("named", ui.Box { h: .Fixed { pt: 34.0 } }) { mut v => v.field(NEW_NAME, "Name of the new folder", s.new_name, ui.FieldSpec { style: field }, { move text => .NameFolder { text } }) }
+                } else {
+                    let st = v.style(ui.Style { hover_bg: .Some(p.line), radius: 7.0, pad: ui.Insets.xy(12.0, 0.0) })
+                    v.row("new", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0, style: st }) { mut v =>
+                        icon(mut v, "icon", "plus", 12.0, p.muted)
+                        say(mut v, "t", "New folder…", 13.0, ui.FACE_REGULAR, p.muted)
+                    }
+                    v.on_click(.NewFolder)
+                }
+            }
+            if s.naming && !s.new_name.trim().is_empty() && !is_folder_name(s.new_name) { warn(p, mut v, "name", "A folder name can’t start or end with a dot, or contain / \\ : * ? \" < > |", p.mark) }
+            if !stay.is_empty() { warn(p, mut v, "stay", "${who_has(l, stay)} ${what_read(l, stay)}. ${if stay.len() == 1 { "It stays where it is" } else { "They stay where they are" }}, because the Kindle would lose ${if stay.len() == 1 { "that" } else { "those" }}.", p.ink) }
+            else if !s.traced { warn(p, mut v, "stay", if s.sure() { "KindleDrop couldn’t check which of these you’ve read. It looks again at each one, and leaves those where they are." } else { "Checking which of these you’ve read…" }, p.mark) }
+            if target is .Some(_) && already > 0 { v.text_box("already", if already == 1 { "1 of them is in that folder already." } else { "${count_text(already)} of them are in that folder already." }, .Fill, .Hug, small) }
+            v.text_box("how", "Each book is copied and compared before the original is removed.", .Fill, .Hug, small)
+            v.row("choices", ui.Box { justify: .End, gap: 10.0 }) { mut v =>
+                button(p, mut v, "keep", "", "Not now", .Raised, true, .Hug, .KeepIt)
+                button(p, mut v, "move", "", if n == 0 { "Nothing to move" } else { "Move ${books_text(n)}" }, .Main, n > 0 && target is .Some(_) && s.sure() && s.usable(), .Hug, .MoveThem)
+            }
+        }
+    }
+}
+
+/// The panel while marking: which books, and what to do with them.
+fn draw_marked(p: Look, s: State, l: Library, mut v: ui.View<Msg>) {
+    let books = places(l, s.marked)
+    let bytes: u64 = 0
+    for i in books { bytes += l.books[i].size }
+    v.col("head", ui.Box { gap: 3.0 }) { mut v =>
+        say(mut v, "t", if books.is_empty() { "No books selected" } else { "${books_text(books.len())} selected" }, 17.0, ui.FACE_SEMIBOLD, p.ink)
+        say(mut v, "size", if books.is_empty() { "Click books to select them. Shift-click selects all in between." } else { size_text(bytes) }, 13.0, ui.FACE_REGULAR, p.muted)
+    }
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(0.0, 8.0) })
+    v.scroll("marked", ui.Box { h: .Fill }) { mut v =>
+        // A long selection is summed up, which keeps the window quick.
+        for n in 0..std.num.min(books.len(), 60u64) {
+            let b = l.books[books[n]]
+            v.row_ix(n, ui.Box { align: .Center, gap: 11.0, style: pad }) { mut v =>
+                draw_thumb(s.pics, mut v, b, 22.0, 32.0)
+                v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                    say(mut v, "title", cut(b.title, 60), 13.0, ui.FACE_MEDIUM, p.ink)
+                    if b.read > 0 { say(mut v, "read", "H${read_text(b)[1..read_text(b).len()]}", 12.0, ui.FACE_REGULAR, p.good) }
+                    else if !b.author.is_empty() { say(mut v, "author", cut(b.author, 30), 12.0, ui.FACE_REGULAR, p.muted) }
+                }
+                v.col("size", ui.Box { w: .Fixed { pt: 58.0 }, align: .End }) { mut v => v.col("in", ui.Box { w: .Hug }) { mut v => say(mut v, "t", size_text(b.size), 12.0, ui.FACE_REGULAR, p.dim) } }
+            }
+            rule(p, mut v, "rule $n")
+        }
+        if books.len() > 60 { v.col("more", ui.Box { style: pad }) { mut v => say(mut v, "t", "and ${count_text(books.len() - 60)} more", 12.0, ui.FACE_REGULAR, p.dim) } }
+    }
+    let free = s.usable() && idle(s) && !books.is_empty()
+    v.col("actions", ui.Box { gap: 8.0 }) { mut v =>
+        if s.work is .Some(w) { draw_work(p, w, mut v) } else {
+            button(p, mut v, "move", "folder", "Move to a folder…", .Main, free, .Fill, .AskFolder)
+            button(p, mut v, "save", "square.and.arrow.down", if books.len() == 1 { "Save a copy to this Mac" } else { "Save copies to this Mac" }, .Plain, free, .Fill, .SaveMarked)
+            button(p, mut v, "delete", "trash", "Delete from Kindle", .Risky, free, .Fill, .AskDelete)
+        }
+    }
+}
+
+/// On the Wrong file type page: what can be repaired at once.
+fn draw_repair_offer(p: Look, s: State, l: Library, mut v: ui.View<Msg>) {
+    let n = repairable(l).len()
+    if n == 0 { return }
+    let st = v.style(ui.Style { bg: .Some(p.raised), radius: 9.0, pad: ui.Insets.xy(14.0, 12.0) })
+    v.row("offer", ui.Box { align: .Center, gap: 12.0, style: st }) { mut v =>
+        icon(mut v, "icon", "bandage", 15.0, p.mark)
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, "t", if n == l.wrong.len() { if n == 1 { "This one can be repaired now" } else { "All of these can be repaired now" } } else { "${count_text(n)} of these can be repaired now" }, 13.0, ui.FACE_SEMIBOLD, p.ink)
+            say(mut v, "how", if s.sure() || !s.usable() { "Each gets a copy with the right name, which is compared with the original. The old one is saved on this Mac, then removed." } else { "Checking which of these you’ve read…" }, 12.0, ui.FACE_REGULAR, p.muted)
+        }
+        button(p, mut v, "repair", "checkmark", "Repair ${books_text(n)}", .Main, s.usable() && idle(s) && s.sure(), .Hug, .RepairAll)
+    }
+}
+
+/// On the Outside Documents page: what can't be read yet, and the button that mends it.
+fn draw_move_offer(p: Look, s: State, l: Library, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.raised), radius: 9.0, pad: ui.Insets.xy(14.0, 12.0) })
+    let n = l.to_move.len()
+    let rest = l.outside - n
+    v.row("offer", ui.Box { align: .Center, gap: 12.0, style: st }) { mut v =>
+        icon(mut v, "icon", "exclamationmark.triangle", 15.0, p.mark)
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, "t", if n == 1 { "1 of these books can’t be read on your Kindle yet" } else { "${count_text(n)} of these books can’t be read on your Kindle yet" }, 13.0, ui.FACE_SEMIBOLD, p.ink)
+            if rest > 0 { say(mut v, "rest", if rest == 1 { "The other one is an extra copy." } else { "The other ${count_text(rest)} are extra copies." }, 12.0, ui.FACE_REGULAR, p.muted) }
+        }
+        button(p, mut v, "move", "folder", if n == 1 { "Make it readable" } else { "Make them readable" }, .Main, s.usable() && idle(s), .Hug, .AskMove)
+    }
+}
+
+/// On the Duplicates page: how much the identical copies take, and the button that removes them.
+fn draw_clean_offer(p: Look, s: State, l: Library, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.raised), radius: 9.0, pad: ui.Insets.xy(14.0, 12.0) })
+    v.row("offer", ui.Box { align: .Center, gap: 12.0, style: st }) { mut v =>
+        icon(mut v, "icon", "square.on.square", 15.0, p.mark)
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, "t", "${extras_text(l.extra)} ${if l.extra == 1 { "takes" } else { "take" }} up ${size_text(l.extra_bytes)}", 13.0, ui.FACE_SEMIBOLD, p.ink)
+            say(mut v, "rest", if s.sure() || !s.usable() { "From ${books_text(l.copies.len())}. One copy of each stays." } else { "Checking which copies you’ve read…" }, 12.0, ui.FACE_REGULAR, p.muted)
+        }
+        button(p, mut v, "clean", "trash", "Clean up identical copies", .Main, s.usable() && idle(s) && s.sure(), .Hug, .AskClean)
+    }
+}
+
+/// About how long the clean-up takes: about 13 MB a second, and a moment for each book.
+fn clean_time(bytes: u64, books: u64) -> str {
+    let minutes = (bytes / 13000000 + books * 6 / 10) / 60 + 1
+    if minutes == 1 { "about a minute" } else { "about $minutes minutes" }
+}
+
+fn draw_confirm_clean(p: Look, l: Library, mut v: ui.View<Msg>) {
+    let dim = scrim(mut v, 0.55)
+    let card = v.style(card_style(p))
+    let words = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+    let small = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let strong = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.ink) })
+    let moves: u64 = 0
+    for c in l.copies { if l.books[c.keep].outside { moves += 1 } }
+    v.col("confirm", ui.Box { h: .Fill, align: .Center, justify: .Center, style: dim }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 480.0 }, gap: 15.0, style: card }) { mut v =>
+            v.text_box("title", "Delete ${extras_text(l.extra)} from your Kindle?", .Fill, .Hug, words)
+            v.text_box("keep", "One copy of each book stays. KindleDrop keeps the copy with your notes or reading place, and otherwise the one your Kindle shows.", .Fill, .Hug, small)
+            if moves > 0 { v.text_box("moves", "${books_text(moves)} that the Kindle doesn’t show yet ${if moves == 1 { "is" } else { "are" }} first moved into its documents folder.", .Fill, .Hug, small) }
+            v.text_box("compare", "Every extra copy is first compared, byte for byte, with the copy that stays. If they differ, both stay.", .Fill, .Hug, small)
+            v.row("good", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+                icon(mut v, "icon", "exclamationmark.triangle", 13.0, p.mark)
+                v.text_box("t", "The extra copies are deleted for good. They are not saved on this Mac.", .Fill, .Hug, strong)
+            }
+            v.text_box("time", "This takes ${clean_time(l.clean_bytes, l.copies.len())}; keep the Kindle plugged in. Books in different versions are not touched.", .Fill, .Hug, small)
+            v.row("choices", ui.Box { justify: .End, gap: 10.0 }) { mut v =>
+                button(p, mut v, "keep", "", "Not now", .Raised, true, .Hug, .KeepIt)
+                button(p, mut v, "clean", "", "Delete ${extras_text(l.extra)}", .Danger, true, .Hug, .CleanAll)
+            }
+        }
+    }
+}
+
+/// About how long moving takes: each book is read twice, at about 13 MB a second.
+fn move_time(bytes: u64, books: u64) -> str {
+    let minutes = (bytes / 6500000 + books / 2) / 60 + 1
+    if minutes == 1 { "about a minute" } else { "about $minutes minutes" }
+}
+
+fn draw_confirm_move(p: Look, l: Library, mut v: ui.View<Msg>) {
+    let dim = scrim(mut v, 0.55)
+    let card = v.style(card_style(p))
+    let words = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+    let small = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let n = l.to_move.len()
+    let rest = l.outside - n
+    // An example of a folder name that is kept; loose books go to Downloads.
+    let folder = ""
+    for i in l.to_move { if folder.is_empty() { let f = folder_for(l.books[i]); if f != "Downloads" { folder = f } } }
+    let where_to = if folder.is_empty() { "KindleDrop moves them into Downloads in the Kindle’s documents folder." } else { "KindleDrop moves them into the Kindle’s documents folder, keeping their folder names, such as $folder." }
+    v.col("confirm", ui.Box { h: .Fill, align: .Center, justify: .Center, style: dim }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 460.0 }, gap: 16.0, style: card }) { mut v =>
+            v.text_box("title", "Make ${books_text(n)} readable on your Kindle?", .Fill, .Hug, words)
+            v.text_box("why", "$where_to Each book is copied there and compared with the original before the original is removed. This takes ${move_time(l.move_bytes, n)}; keep the Kindle plugged in.", .Fill, .Hug, small)
+            if rest > 0 { v.text_box("rest", if rest == 1 { "The extra copy stays where it is." } else { "The ${count_text(rest)} extra copies stay where they are." }, .Fill, .Hug, small) }
+            v.row("choices", ui.Box { justify: .End, gap: 10.0 }) { mut v =>
+                button(p, mut v, "keep", "", "Not now", .Raised, true, .Hug, .KeepIt)
+                button(p, mut v, "move", "", "Move ${books_text(n)}", .Main, true, .Hug, .MoveAll)
+            }
+        }
+    }
+}
+
+fn draw_notice(p: Look, s: State, n: Notice, mut v: ui.View<Msg>) {
+    let under = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: SIDE_W, top: 0.0, right: if has_panel(s) { PANEL_W } else { 0.0 }, bottom: 24.0 } })
+    let card = v.style(ui.Style { bg: .Some(p.raised), border: .Some(p.edge), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(14.0, 9.0), shadow_blur: 16.0, shadow_dy: 6.0, shadow_alpha: 0.35 })
+    v.col("notice", ui.Box { h: .Fill, align: .Center, justify: .End, style: under }) { mut v =>
+        v.row("card", ui.Box { w: .Hug, align: .Center, gap: 12.0, style: card }) { mut v =>
+            icon(mut v, "icon", if n.bad { "exclamationmark.triangle" } else { "checkmark" }, 13.0, if n.bad { p.bad } else { p.good })
+            v.col("t", ui.Box { w: .Hug }) { mut v => say(mut v, "t", n.text, 13.0, ui.FACE_REGULAR, p.ink) }
+            if !n.path.is_empty() && s.usable() && idle(s) { link(p, mut v, "back", "", "Put back", .PutBack) }
+            if !n.file.is_empty() { link(p, mut v, "show", "", "Show in Finder", .ShowFile) }
+            icon_button(p, mut v, "close", "xmark", "Close", false, .HideNotice)
+        }
+    }
+}
+
+fn draw_drop(p: Look, s: State, mut v: ui.View<Msg>) {
+    let dim = v.style(ui.Style { bg: .Some(p.bg.with_alpha(0.96)), overlay: true, blocks_input: true, pad: ui.Insets.all(24.0) })
+    let edge = v.style(ui.Style { border: .Some(p.mark), border_w: 2.0, radius: 14.0 })
+    v.col("drop", ui.Box { h: .Fill, style: dim }) { mut v =>
+        v.col("edge", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0, style: edge }) { mut v =>
+            icon(mut v, "icon", if s.usable() { "square.and.arrow.down" } else { "ipad" }, 36.0, p.mark)
+            say(mut v, "t", if s.usable() { "Drop to send to your Kindle" } else { "Plug in your Kindle first" }, 22.0, ui.FACE_SEMIBOLD, p.ink)
+            if s.usable() { say(mut v, "why", "They go to ${if s.dest.is_empty() { "the documents folder" } else { own(s.dest) }}. Your files on this Mac stay where they are.", 13.0, ui.FACE_REGULAR, p.muted) }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = look(s.light)
+    let root = v.style(ui.Style { bg: .Some(p.bg) })
+    v.stack("all", ui.Box { h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Escape)
+        v.key(.Char { ch: 102 }, ui.Mods { cmd: true }, .FocusSearch)
+        v.key(.Char { ch: 111 }, ui.Mods { cmd: true }, .PickBooks)
+        v.key(.Char { ch: 114 }, ui.Mods { cmd: true }, .Refresh)
+        v.key(.Left, ui.Mods {}, .Move { by: .Left })
+        v.key(.Right, ui.Mods {}, .Move { by: .Right })
+        v.key(.Up, ui.Mods {}, .Move { by: .Up })
+        v.key(.Down, ui.Mods {}, .Move { by: .Down })
+        v.key(.Backspace, ui.Mods { cmd: true }, .AskDelete)
+        v.key(.Char { ch: 97 }, ui.Mods { cmd: true }, .MarkAll)
+        v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+            draw_side(p, s, mut v)
+            if s.phase is .Ready { library } {
+                let picked = s.picked()
+                let main = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 0.0 } })
+                v.col("main", ui.Box { h: .Fill, gap: 16.0, style: main }) { mut v =>
+                    draw_top(p, s, library, mut v)
+                    if !s.plugged { draw_unplugged(p, s, mut v) }
+                    else if s.filter is .Outside && !library.to_move.is_empty() && !(s.sending && s.moves()) { draw_move_offer(p, s, library, mut v) }
+                    else if s.filter is .Twice && library.extra > 0 && !(s.sending && s.cleans()) { draw_clean_offer(p, s, library, mut v) }
+                    else if s.filter is .Wrong && !library.wrong.is_empty() && !s.sending { draw_repair_offer(p, s, library, mut v) }
+                    let empty = if s.filter is .Deleted { s.gone.is_empty() } else if s.filter is .Wrong { library.wrong.is_empty() } else if s.filter is .Twice { library.groups.is_empty() } else if s.filter is .Series { s.sets.is_empty() } else { s.shown.is_empty() }
+                    if empty { draw_empty(p, s, mut v) } else {
+                        if s.list && !own_page(s.filter) && !(s.filter is .Series) { draw_list_head(p, s, mut v, shelf_w(s)) }
+                        draw_shelf(p, s, library, mut v)
+                    }
+                }
+                if has_panel(s) {
+                    let side = v.style(ui.Style { bg: .Some(p.panel), pad: ui.Insets.all(24.0) })
+                    v.col("panel", ui.Box { w: .Fixed { pt: PANEL_W }, h: .Fill, gap: 18.0, style: side }) { mut v =>
+                        if !s.jobs.is_empty() { draw_sending(p, s, library, mut v) }
+                        else if s.marking { draw_marked(p, s, library, mut v) }
+                        else if s.chosen() is .Some(g) { draw_choose(p, s, library, g, mut v) }
+                        else if picked is .Some(i) { draw_details(p, s, library, i, mut v) }
+                    }
+                }
+            } else { draw_message(p, s, mut v) }
+        }
+        if s.notice is .Some(n) { draw_notice(p, s, n, mut v) }
+        if s.phase is .Ready { library } {
+            match s.ask {
+                .Nothing => {}
+                .Delete { paths } => draw_ask_delete(p, s, library, paths, mut v)
+                .Folder { paths } => draw_ask_folder(p, s, library, paths, mut v)
+                .Readable => if !library.to_move.is_empty() { draw_confirm_move(p, library, mut v) }
+                .Clean => if library.extra > 0 { draw_confirm_clean(p, library, mut v) }
+            }
+        }
+        if s.over { draw_drop(p, s, mut v) }
+    }
+}

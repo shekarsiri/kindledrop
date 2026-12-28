@@ -1,0 +1,284 @@
+namespace kindledrop_blood
+
+fn on_kindle(path: str, size: u64, added: u64, day: u32, known: Option<Calibre>) -> Book {
+    Book.new(Found { path: "documents/$path", size, added, day }, known, Inside {})
+}
+fn book(path: str) -> Book { on_kindle(path, 100, 1000, 20261228, .None) }
+
+fn two_shelves() -> Library {
+    let books: Vec<Book> = [
+        on_kindle("Downloads/Dune - Frank Herbert.epub", 300, 50, 20261201, .None),
+        on_kindle("Foundation - Isaac Asimov.pdf", 900, 90, 20261228, .None),
+        on_kindle("Set/Jasper Quill - Book 10 - A Storm in a Cup.pdf", 200, 10, 20260824, .None),
+        on_kindle("Set/Jasper Quill - Book 2 - Crown of the Paper King.pdf", 100, 20, 20260824, .None),
+    ]
+    Library.counted(Library { model: "Test", total: 1, free: 1, millis: 1, today: 20261228, books })
+}
+
+test "reads title and author from common file names" {
+    let a = book("Sci-Fi/Dune - Frank Herbert.epub")
+    assert a.title == "Dune" && a.author == "Frank Herbert" && a.format == "EPUB" && a.folder == "Sci-Fi"
+    let b = book("The River Is Near (Clara Finch).azw3")
+    assert b.title == "The River Is Near" && b.author == "Clara Finch" && b.format == "AZW3" && b.folder == ""
+    let c = book("Notes.v2.txt")
+    assert c.title == "Notes.v2" && c.author == "" && c.format == "TXT"
+}
+
+test "reads the awkward names found on a real Kindle" {
+    let g = book("First Series/Jasper Quill - Book 71 - Jasper on Ice.pdf")
+    assert g.title == "Jasper on Ice" && g.author == "Jasper Quill" && g.series == "Jasper Quill" && g.number == 71
+    let z = book("The Quiet Lodger (Nina Calloway) (any-library.example, any-lib.example).azw3")
+    assert z.title == "The Quiet Lodger" && z.author == "Nina Calloway"
+    let p = book("Pack for Winter (Owen Marsh)).azw3")
+    assert p.title == "Pack for Winter" && p.author == "Owen Marsh"
+    assert book("It Rained All August_QWERT7YUIOP3ASDFG9HJKLZ2XCVBNM45.azw3").title == "It Rained All August"
+    let e = book("Lighthouse (Second Edition)_B0123ABC4D_sample.kfx")
+    assert e.title == "Lighthouse (Second Edition)" && e.author == ""
+    assert book("A New Door... (Any-Library) MNBVC6LKJHG4FDSAP8OIUYT5REWQZX23.pdf").title == "A New Door..."
+    assert book("4_1234567890123456789.pdf").title == "4 1234567890123456789"
+    assert book("X - Book 36 - Jasper_s Valentine.pdf").title == "Jasper's Valentine"
+    assert book("X - Book 66 - Operation_ Paper Boat.pdf").title == "Operation: Paper Boat"
+    assert book("snake_case_name.pdf").title == "snake case name"
+}
+
+test "keeps odd names whole" {
+    assert book("(2024).pdf").title == "(2024)"
+    let copy = book("Dune (1).epub")
+    assert copy.title == "Dune (1)" && copy.author == ""
+    assert book("no_extension").title == "no extension"
+    assert book("Ελληνικές ιστορίες - Συγγραφέας.epub").author == "Συγγραφέας"
+}
+
+test "Calibre details are used only for the same path and size" {
+    let known = calibre_index("[{\"lpath\":\"documents/downloads/a - b.epub\",\"size\":10,\"title\":\"Real Title\",\"authors\":[\"One\",\"Two\"],\"series\":\"Saga\",\"series_index\":4.0,\"comments\":null,\"user_metadata\":{\"x\":[1]}}]")
+    let c = known.get(calibre_key("documents/Downloads/A - B.epub", 10))?
+    let b = on_kindle("Downloads/A - B.epub", 10, 0, 0, .Some(c))
+    assert b.title == "Real Title" && b.author == "One, Two" && b.series == "Saga" && b.number == 4
+    assert !known.contains(calibre_key("documents/Downloads/A - B.epub", 11))
+    assert calibre_index("not json").len() == 0
+}
+
+test "Calibre titles that are really file names are read like file names" {
+    let known = calibre_index("[{\"lpath\":\"d\",\"size\":1,\"title\":\"Deep Water (Simon Grant) (Any-Library)\",\"authors\":[\"Unknown\"],\"series\":null,\"series_index\":null}]")
+    let b = on_kindle("d", 1, 0, 0, .Some(known.get(calibre_key("d", 1))?))
+    assert b.title == "Deep Water" && b.author == "Simon Grant"
+}
+
+test "search needs every word, in any order and case" {
+    let l = two_shelves()
+    assert visible(l, .All, "", .Title).len() == 4
+    assert visible(l, .All, "HERBERT dune", .Title) == [0u64]
+    assert visible(l, .All, "asimov pdf ", .Title) == [1u64]
+    assert visible(l, .All, "asimov epub", .Title).is_empty()
+}
+
+test "sorts and filters" {
+    let l = two_shelves()
+    assert visible(l, .All, "", .Newest) == [1u64, 0, 3, 2]
+    assert visible(l, .All, "", .Largest) == [1u64, 0, 2, 3]
+    assert visible(l, .All, "", .Title) == [2u64, 3, 0, 1]
+    assert visible(l, .All, "", .Author)[0] == 0u64
+    assert visible(l, .Series, "", .Newest) == [3u64, 2]
+    assert visible(l, .Month, "", .Newest) == [1u64, 0]
+    assert visible(l, .Format { name: "PDF" }, "jasper", .Newest).len() == 2
+    assert visible(l, .Folder { name: "" }, "", .Newest) == [1u64]
+}
+
+test "counts formats, folders and this month" {
+    let l = two_shelves()
+    assert l.formats[0].name == "PDF" && l.formats[0].books == 3 && l.formats[0].bytes == 1200
+    assert l.folders[0].name == "Set" && l.new == 2 && l.sets.len() == 1 && l.bytes == 1500
+    assert l.has_file("dune - frank herbert.EPUB", 300) && !l.has_file("Dune - Frank Herbert.epub", 301)
+}
+
+test "short text" {
+    assert cut("hello", 5) == "hello" && cut("hello!", 5) == "hello…"
+    assert cut("Συγγραφέας", 2) == "Συ…"
+    assert cover_title("Walk With Intention: Rethink Your Mornings") == "Walk With Intention"
+    assert month_text(20261228) == "December 2026" && day_text(20260801) == "1 Aug 2026" && month_text(0) == "Date unknown"
+    assert size_text(0) == "0 B" && size_text(1536) == "1.5 KB" && size_text(5368709120) == "5.0 GB"
+}
+
+fn outside(path: str, size: u64, print: u64) -> Book { Book.new(Found { path: own(path), size }, .None, Inside { print }) }
+
+test "books outside documents are read with their folders" {
+    let a = outside("Family Books/Jasper Quill/Jasper Quill/Lantern Isles/Lantern Isles - Book 5 - The Harbor of Glass.pdf", 1, 0)
+    assert a.outside && a.title == "The Harbor of Glass" && a.author == "Jasper Quill" && a.series == "Lantern Isles" && a.number == 5
+    let b = outside("G/Jasper Quill/Lantern Isles/Lantern Isles - Special Edition - Book 2 - The Keeper of Tides.pdf", 1, 0)
+    assert b.title == "The Keeper of Tides" && b.series == "Lantern Isles: Special Edition" && b.number == 2 && b.author == "Jasper Quill"
+    let c = outside("G/Jasper Quill/Lantern Isles/Lantern Isles - Book 1.pdf", 1, 0)
+    assert c.title == "Lantern Isles" && c.number == 1 && c.author == "Jasper Quill"
+    let d = outside("G/Jasper Quill/Retells the Legends/Jasper Retells the Legends - Robin Hood.pdf", 1, 0)
+    assert d.title == "Robin Hood" && d.author == "Jasper Quill" && d.series == "Jasper Retells the Legends"
+    let e = outside("G/Jasper Quill/First Series/Jasper Quill - Book 61 - Attic Treasure Map.pdf", 1, 0)
+    assert e.title == "Attic Treasure Map" && e.author == "Jasper Quill" && e.folder == "G/Jasper Quill/First Series"
+    let f = outside("Top.pdf", 1, 0)
+    assert f.outside && f.folder == "" && f.title == "Top"
+    assert !book("A/B.pdf").outside && book("A/C/B.pdf").folder == "A/C"
+}
+
+test "a copy the Kindle does not show never stops a send" {
+    let l = Library.counted(Library { model: "T", total: 1, free: 1, millis: 1, today: 20261228, books: [outside("Kids/Dune.epub", 5, 0)] })
+    assert !l.has_file("Dune.epub", 5) && l.outside == 1 && l.folders.is_empty()
+    assert visible(l, .Outside, "", .Title) == [0u64]
+}
+
+fn inside(path: str, title: str, author: str) -> Book {
+    Book.new(Found { path: "documents/$path", size: 1 }, .None, Inside { title: own(title), author: own(author), series: "S", number: 4 })
+}
+
+test "titles from inside a book mend names that were cut off" {
+    let a = inside("Tobias Reed and the Prisoner o - E.L. Rowan.epub", "Tobias Reed and the Prisoner of Thornwick", "E.L. Rowan")
+    assert a.title == "Tobias Reed and the Prisoner of Thornwick" && a.author == "E.L. Rowan" && a.series == "S" && a.number == 4
+    assert inside("Rebuild - Jonas Frey.epub", "Rebuild - Jonas Frey", "Jonas Frey").title == "Rebuild"
+    for junk in ["Unknown", "untitled", "Microsoft Word - ch1.doc", "B00ABCDEFG", " "] { assert inside("Dune - Frank Herbert.epub", junk, "X").title == "Dune" }
+    assert inside("Dune - Frank Herbert.epub", "Dune", "").author == "Frank Herbert"
+}
+
+fn groups(books: Vec<Book>) -> Vec<Vec<u64>> { [g.books.clone() for g in same_books(books, [])] }
+
+test "finds the same book twice" {
+    let twins: Vec<Book> = [outside("Kids/A - Book 3 - Cat.pdf", 9, 77), book("Z.pdf"), Book.new(Found { path: "documents/Other name.pdf", size: 9 }, .None, Inside { print: 77 })]
+    let found = same_books(twins, [])
+    // Identical files match whatever they are called, and the one the Kindle shows comes first.
+    assert found.len() == 1 && found[0].same && found[0].books == [2u64, 0]
+    assert groups([book("Dune - Frank Herbert.epub"), book("D/Dune - Frank Herbert.azw3"), book("Dune (1).epub"), book("Dune.epub")]) == [[0u64, 1], [2, 3]]
+    assert groups([book("Outline - Greta Lindqvist.epub"), on_kindle("Outline (Lindqvist).epub", 5, 1, 1, .None)]) == [[0u64, 1]]
+    assert !same_books([book("Dune - Frank Herbert.epub"), book("Dune - Frank Herbert.azw3")], [])[0].same
+}
+
+fn part(name: str, title: str) -> Book {
+    Book.new(Found { path: "documents/$name", size: 1 }, .None, Inside { title: own(title), author: "Adam Bergman" })
+}
+
+test "never takes parts of a set for the same book" {
+    assert groups([book("The Road After The Rain 4 - PaperFox.epub"), book("The Road After The Rain 5 - PaperFox.epub")]).is_empty()
+    assert groups([part("Collected Letters Part 2.epub", "Collected Letters: Part 2: Update"), part("Collected Letters Part 3.epub", "Collected Letters: Part 3: Maps")]).is_empty()
+    // Two untitled books by nobody are not a match either.
+    assert groups([on_kindle("(1).pdf", 1, 1, 1, .None), on_kindle("(2).pdf", 2, 1, 1, .None)]).is_empty()
+}
+
+test "large counts and times" {
+    assert count_text(7) == "7" && count_text(1234) == "1,234" && count_text(1002003) == "1,002,003" && books_text(1) == "1 book"
+    assert time_text(1421) == "14:21" && time_text(905) == "9:05"
+}
+
+test "names sorted by surname read naturally" {
+    for pair in [("Doe, Jane", "Jane Doe"), ("Rowan, E.L.", "E.L. Rowan"), ("Carl Vance, Tom Reyes", "Carl Vance, Tom Reyes"), ("Anaximander, Blue Oak", "Anaximander, Blue Oak"), ("Amy, Bo, Cy", "Amy, Bo, Cy"), ("Ekdahl, MD", "Ekdahl, MD"), ("Plato", "Plato"), ("", "")] {
+        assert natural(pair.0) == pair.1
+    }
+}
+
+test "each book outside documents moves once, unless the Kindle already shows it" {
+    let books: Vec<Book> = [
+        outside("A/Fantasy/Cat.pdf", 9, 0), outside("B/A/Fantasy/cat.pdf", 9, 0), outside("Other name.pdf", 7, 55), outside("A/x.pdf", 7, 55)
+        outside("Old/B.pdf", 100, 0), book("B.pdf"), outside("Old/B.pdf", 101, 0)
+    ]
+    assert books_to_move(books, []) == [0u64, 2, 6]
+    let l = Library.counted(Library { model: "T", total: 1, free: 1, millis: 1, today: 20261228, books })
+    assert shown_elsewhere(l, 4) && !shown_elsewhere(l, 0) && !shown_elsewhere(l, 6) && l.move_bytes == 117
+}
+
+test "a moved book keeps the name of its folder" {
+    assert folder_for(outside("G/Jasper Quill/Lantern Isles/x.pdf", 1, 0)) == "Lantern Isles"
+    assert folder_for(outside("Top.pdf", 1, 0)) == "Downloads" && folder_for(outside("a/.hidden/x.pdf", 1, 0)) == "Downloads" && folder_for(outside("a/Dictionaries/x.pdf", 1, 0)) == "Downloads"
+}
+
+test "an unfinished move is offered again, before the others" {
+    let books: Vec<Book> = [outside("A/One.pdf", 5, 0), outside("A/Two.pdf", 6, 0), book("Two.pdf"), Book.new(Found { path: "A/Three.pdf", size: 100, goes: "documents/Set" }, .None, Inside {}), book("Three.pdf")]
+    assert books_to_move(books, []) == [3u64, 0, 1]
+    let l = Library.counted(Library { model: "T", total: 1, free: 1, millis: 1, today: 20261228, books })
+    assert !shown_elsewhere(l, 3) && l.to_move.len() == 3
+    let all = moves_in("documents/Kids/a b.pdf\tKids/A b.pdf\t12\nbroken\n")
+    assert all.len() == 1 && all[0].book == calibre_key("Kids/a b.pdf", 12) && goes_to(all, all[0].book) == "documents/Kids" && goes_to(all, "x|1") == ""
+}
+
+fn copy(path: str, read: u32, print: u64) -> Book { Book.new(Found { path: own(path), size: 100, read }, .None, Inside { print }) }
+fn kept(books: Vec<Book>) -> Vec<(u64, u64)> { [(c.keep, c.extras.len()) for c in extra_copies(books, [])] }
+
+test "which identical copy stays" {
+    // The one in documents, then the tidier name.
+    assert kept([copy("Kids/Cat.pdf", 0, 0), copy("documents/A/Cat.pdf", 0, 0)]) == [(1u64, 1u64)]
+    for bad in ["4_1111222233334444555.pdf", "tmpx9.pdf", "Cat (1).pdf", "Cat.epub.pdf", "@Library - Cat.pdf"] { assert kept([copy("documents/$bad", 0, 9), copy("documents/Some Cat.pdf", 0, 9)]) == [(1u64, 1u64)] }
+    // The same bytes under another format are not an extra copy, and the one that opens is suggested.
+    let wrong = copy("documents/A/4_10.epub.txt", 1, 9)
+    let right = copy("documents/A/Cat.epub", 0, 9)
+    assert kept([copy("documents/A/4_10.epub.txt", 1, 9), copy("documents/A/Cat.epub", 0, 9)]).is_empty() && better(right, wrong) && !better(wrong, right)
+    // Between two names no one chose, the better one.
+    for pair in [("4_1001 (1).pdf", "4_1001.pdf"), ("4_9876543210987654321.pdf", "@SomeLibrary2 -Paper Kings by Ben Rowe.pdf"), ("tmpx (2).pdf", "tmpx.pdf"), ("Cat (1).pdf", "@Cat.pdf")] {
+        assert kept([copy("documents/${pair.0}", 0, 9), copy("documents/${pair.1}", 0, 9)]) == [(1u64, 1u64)]
+        assert kept([copy("documents/${pair.1}", 0, 9), copy("documents/${pair.0}", 0, 9)]) == [(0u64, 1u64)]
+    }
+    // What was read or written on always stays, and is never an extra copy.
+    assert kept([copy("documents/A/Cat.pdf", 0, 0), copy("documents/B/Cat.pdf", 1, 0)]) == [(1u64, 1u64)]
+    assert kept([copy("documents/A/Cat.pdf", 1, 0), copy("documents/B/Cat.pdf", 2, 0), copy("Kids/Cat.pdf", 0, 0)]) == [(1u64, 1u64)]
+    assert kept([copy("documents/A/Cat.pdf", 1, 0), copy("documents/B/Cat.pdf", 2, 0)]).is_empty()
+    // Known to differ inside, another size, or a move not finished: left alone.
+    assert kept([copy("documents/A/Cat.pdf", 0, 7), copy("Kids/Cat.pdf", 0, 8)]).is_empty()
+    assert kept([copy("documents/A/Cat.pdf", 0, 0), outside("Kids/Cat.pdf", 101, 0)]).is_empty()
+    assert kept([copy("documents/A/Cat.pdf", 0, 0), Book.new(Found { path: "Kids/Cat.pdf", size: 100, goes: "documents/Set" }, .None, Inside {})]).is_empty()
+}
+
+test "series have tidy names, and only real ones count" {
+    for pair in [("Mirabel Von Dusk", "Mirabel von Dusk"), ("Nora Quill - Special Edition", "Nora Quill: Special Edition"), ("The Art of Rest:", "The Art of Rest"), ("The Voyage Through Time", "The Voyage Through Time"), ("X - The End", "X: The End")] { assert series_name(pair.0) == pair.1 }
+    let a = book("G/Nora Quill - Special Edition - Book 2 - Ice.pdf")
+    assert a.series == "Nora Quill: Special Edition" && a.author == "Nora Quill"
+    let l = Library.counted(Library { model: "T", total: 1, free: 1, millis: 1, today: 1, books: [
+        book("J/The Voyage - Book 1 - Glaciers.pdf"), outside("Ann Author/The Voyage/The Voyage - Book 1 - Glaciers.pdf", 1, 0), book("J/The Voyage - Book 12 - Rivers.pdf")
+        Book.new(Found { path: "documents/x.pdf", size: 1 }, .None, Inside { title: "Trade", author: "Bo", series: "Trade:" })
+    ] })
+    assert l.sets.len() == 1 && l.sets[0].author == "Ann Author" && l.sets[0].books.len() == 2 && l.sets[0].copies == [2u64, 1] && l.sets[0].missing == 10 && l.books[2].author == "Ann Author" && l.books[3].series == ""
+}
+
+test "folders come with the folders in them, the fullest first" {
+    let books: Vec<Book> = [book("Down/self/A.epub"), book("Down/self/B.epub"), book("Down/deep/er/C.epub"), book("Down/D.epub"), book("Set/E.epub"), book("F.epub"), book("Set two/G.epub"), outside("Kids/H.epub", 1, 0)]
+    let l = Library.counted(Library { model: "T", total: 1, free: 1, millis: 1, today: 1, books })
+    assert [f.name.clone() for f in l.folders] == ["Down", "Down/self", "Down/deep", "Down/deep/er", "Set", "Set two", ""]
+    assert [f.books for f in l.folders] == [4u64, 2, 1, 1, 1, 1, 1] && [f.here for f in l.folders] == [1u64, 2, 0, 1, 1, 1, 1] && l.folders[0].kids && !l.folders[1].kids && l.folders[3].depth == 2
+    assert visible(l, .Folder { name: "Down" }, "", .Title).len() == 4 && visible(l, .Folder { name: "Set" }, "", .Title).len() == 1 && visible(l, .Folder { name: "" }, "", .Title).len() == 1
+    assert shelf_name("Down/self") == "self" && way_text("Down/self") == "Down / self" && shelf_of("documents/Down/self") == "Down/self" && shelf_of("documents") == "" && on_kindle_at("") == "documents"
+}
+
+test "names a new folder can have" {
+    for good in ["Kids", " To read ", "Ιστορίες", "Sci-Fi (old)"] { assert is_folder_name(good) }
+    for bad in ["", "  ", ".hidden", "a/b", "what?", "dot.", "x.sdr", "a:b", "\"q\""] { assert !is_folder_name(bad) }
+}
+
+test "copies that were compared and differ are no longer extra copies" {
+    let books: Vec<Book> = [copy("documents/A/Cat.pdf", 0, 0), copy("Kids/Cat.pdf", 0, 0), copy("More/Cat.pdf", 0, 0)]
+    let pairs = pairs_in("documents/A/Cat.pdf\tkids/cat.pdf\t100\nbroken\n")
+    assert pairs == [apart_key("Kids/Cat.pdf", "documents/A/Cat.pdf", 100)]
+    let l = Library.counted(Library { model: "T", total: 1, free: 1, millis: 1, today: 1, books, apart: pairs })
+    // The third may still be a copy of the first; the pair never comes together again through it.
+    assert l.extra == 1 && l.copies[0].keep == 0 && l.copies[0].extras == [2u64] && l.groups.len() == 1 && !l.groups[0].same
+    // The one that differs has no equal in documents now, so it can be moved there.
+    assert l.to_move == [1u64] && !shown_elsewhere(l, 1) && shown_elsewhere(l, 2)
+    // Another size is another file: the old answer doesn't count.
+    let other = Library.counted(Library { model: "T", total: 1, free: 1, millis: 1, today: 1, books: [copy("documents/A/Cat.pdf", 0, 0), copy("Kids/Cat.pdf", 0, 0)], apart: pairs_in("documents/A/Cat.pdf\tKids/Cat.pdf\t99\n") })
+    assert other.extra == 1
+}
+
+test "books with the wrong ending, and which can be repaired" {
+    let books: Vec<Book> = [book("T/Dune.epub.txt"), book("T/Emma.epub.txt"), book("U/Emma.epub"), book("T/notes.txt"), Book.new(Found { path: "documents/T/Read.epub.txt", size: 100, read: 1 }, .None, Inside {})]
+    let l = Library.counted(Library { model: "T", total: 1, free: 1, millis: 1, today: 1, books })
+    assert l.wrong == [0u64, 1, 4] && right_name(l.books[0]) == "Dune.epub" && right_name(l.books[3]) == "notes.txt"
+    assert spare_of(l, 0) is .None && spare_of(l, 1) is .Some(j) && j == 2 && repairable(l) == [0u64]
+}
+
+test "a series names a few missing books, and counts many" {
+    let few = series_of([book("S/Cats - Book 1 - A.pdf"), book("S/Cats - Book 4 - B.pdf"), book("S/Cats - Book 6 - C.pdf")])
+    assert few[0].gaps == [2u32, 3, 5] && few[0].span() == "Missing: 2, 3, 5"
+    let many = series_of([book("S/Cats - Book 1 - A.pdf"), book("S/Cats - Book 19 - B.pdf")])
+    assert many[0].gaps.is_empty() && many[0].missing == 17 && many[0].span() == "17 books missing, up to 19"
+    let whole = series_of([book("S/Cats - Book 1 - A.pdf"), book("S/Cats - Book 2 - B.pdf")])
+    assert whole[0].span() == "Books 1 to 2"
+}
+
+test "the list of deleted books, with and without a note" {
+    let a = deleted_of("Dune (2).epub\t100\t1700000000\t00000000000000ff\tdocuments/Down/self/Dune.epub\tDune\tFrank Herbert", "/home/Deleted", 20261228, 1641, 1700000000, 255, true)
+    assert a is .Some(d) && d.file == "/home/Deleted/Dune (2).epub" && d.path == "documents/Down/self/Dune.epub" && d.book.title == "Dune" && d.book.author == "Frank Herbert" && d.book.folder == "Down/self" && d.book.cover && d.book.key == 255 && d.book.size == 100
+    let b = deleted_of("Emma - Jane Austen.epub\t9\t5\t\t\t\t", "/d", 1, 1, 5, 0, false)
+    assert b is .Some(e) && e.path == "" && e.book.title == "Emma" && e.book.author == "Jane Austen"
+    assert deleted_of("broken", "/d", 1, 1, 1, 0, false) is .None && hex("00000000000000ff") == 255 && hex("") == 0
+    assert near_day(20261228, 20261228) == "Today" && near_day(20261227, 20261228) == "Yesterday" && day_before(20260301) == 20260228 && day_before(20240301) == 20240229 && day_before(20260101) == 20251231 && day_before(20260501) == 20260430
+}

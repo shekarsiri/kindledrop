@@ -1,0 +1,106 @@
+/// Series: tidy names, and which books belong to each. Pure: it only sorts what is already known.
+namespace kindledrop_blood
+
+/// One series. `books` holds each different book once, in reading order; `copies` says how many
+/// files there are of each. `missing` counts the numbers up to `last` that aren't on the Kindle, and
+/// `gaps` lists them when they are few.
+pub struct Series { name: str, author: str, books: Vec<u64>, copies: Vec<u64>, first: u32, last: u32, missing: u64, gaps: Vec<u32> = [] }
+
+/// More missing books than this are only counted, not named.
+const MOST_GAPS: u64 = 5
+
+const SMALL: [str; 9] = ["von", "van", "de", "of", "and", "the", "in", "a", "an"]
+
+/// "Mirabel Von Dusk" as "Mirabel von Dusk", "Nora Quill - Special Edition" as
+/// "Nora Quill: Special Edition", and no colon at the end.
+pub fn series_name(raw: str) -> str {
+    let s = own(raw.trim())
+    while s.ends_with(":") { s = own(s[0..s.len() - 1].trim()) }
+    let out = ""
+    for w in s.split(" ") {
+        if w == "-" && !out.is_empty() { out = "$out:"; continue }
+        let word = own(w)
+        if !out.is_empty() && !out.ends_with(":") { for x in SMALL { if lower(w) == x { word = own(x) } } }
+        out = if out.is_empty() { move word } else { "$out $word" }
+    }
+    out
+}
+
+/// Mends what single file names get wrong. A name like "The Voyage - Book 1 - Glaciers" makes the
+/// series look like the author, and one book without a number is not a series.
+fn mend_series(mut books: Vec<Book>) {
+    let authors: Map<str, str> = Map.new<str, str>()
+    let titles: Map<str, str> = Map.new<str, str>()
+    let many: Map<str, bool> = Map.new<str, bool>()
+    for b in books {
+        if b.series.is_empty() { continue }
+        if b.author != b.series && !b.author.is_empty() && !authors.contains(b.series) { authors.insert(own(b.series), own(b.author)) }
+        let title = plain(b.title)
+        let seen = try { Option.Some(own(titles.get(b.series)?)) } catch { std.NotFound { .. } => Option<str>.None }
+        if seen is .Some(t) { if t != title { many.insert(own(b.series), true) } } else { titles.insert(own(b.series), title) }
+        if b.number > 0 { many.insert(own(b.series), true) }
+    }
+    for b in mut books {
+        if b.series.is_empty() { continue }
+        let known = many.contains(b.series)
+        if !known { b.series = "" }
+        else if b.author == b.series && b.series.starts_with("The ") {
+            b.author = try { own(authors.get(b.series)?) } catch { std.NotFound { .. } => "" }
+        } else { continue }
+        b.hay = lower("${b.title} ${b.author} ${b.series} ${b.format}")
+    }
+}
+
+struct Part { at: u64, order: str }
+
+pub fn series_of(books: Vec<Book>) -> Vec<Series> {
+    let where_is: Map<str, u64> = Map.new<str, u64>()
+    let members: Vec<Vec<Part>> = []
+    for i in 0..books.len() {
+        let b = books[i]
+        if b.series.is_empty() { continue }
+        let key = lower(b.series)
+        let known = try { Option.Some(where_is.get(key)? + 0) } catch { std.NotFound { .. } => Option<u64>.None }
+        let part = Part { at: i, order: "${1000000 + (if b.number > 0 { b.number } else { 900000 })} ${plain(b.title)}" }
+        if known is .Some(k) { members[k].push(move part) } else { where_is.insert(key, members.len()); members.push([move part]) }
+    }
+    let out: Vec<Series> = []
+    for m in move members {
+        let parts = m
+        parts.sort_by { (a: Part, b: Part) -> Ordering => a.order.cmp(b.order) }
+        let s = Series { name: own(books[parts[0].at].series), author: "", books: [], copies: [], first: 0, last: 0, missing: 0 }
+        let last = ""
+        let numbers: u64 = 0
+        for x in parts {
+            let b = books[x.at]
+            if s.author.is_empty() { s.author = own(b.author) }
+            let end = s.books.len()
+            if end > 0 && x.order == last {
+                s.copies[end - 1] += 1
+                if better(b, books[s.books[end - 1]]) { s.books[end - 1] = x.at }
+                continue
+            }
+            last = own(x.order)
+            if b.number > 0 && b.number != s.last { for n in s.last + 1..b.number { if s.gaps.len() <= MOST_GAPS { s.gaps.push(n) } }; numbers += 1; if s.first == 0 { s.first = b.number }; s.last = b.number }
+            s.books.push(x.at)
+            s.copies.push(1)
+        }
+        let whole = s.last.to_u64()
+        s.missing = if whole > numbers { whole - numbers } else { 0 }
+        if s.missing > MOST_GAPS { s.gaps = [] }
+        out.push(move s)
+    }
+    out.sort_by { (a: Series, b: Series) -> Ordering => if a.books.len() == b.books.len() { a.name.cmp(b.name) } else { b.books.len().cmp(a.books.len()) } }
+    out
+}
+
+/// "Books 1 to 33", "Missing: 9, 22", or "9 books missing, up to 19".
+pub fn Series.span(s: Series) -> str {
+    if s.last == 0 { return "" }
+    if !s.gaps.is_empty() {
+        let out = "Missing: "
+        for i in 0..s.gaps.len() { out = if i == 0 { "$out${s.gaps[i]}" } else { "$out, ${s.gaps[i]}" } }
+        return out
+    }
+    if s.missing > 0 { "${count_text(s.missing)} books missing, up to ${s.last}" } else if s.first == s.last { "Book ${s.first}" } else { "Books ${s.first} to ${s.last}" }
+}

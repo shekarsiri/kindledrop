@@ -1,0 +1,964 @@
+/// What the window remembers, and what each click or key does.
+namespace kindledrop_blood
+
+@derive(Eq) pub enum Msg {
+    /// `Open` comes once, `Tick` every second: they notice the Kindle and keep covers coming.
+    Open, Tick, Refresh, Poll
+    Search { text: str }, FocusSearch
+    Show { filter: Filter }
+    Order { sort: Sort }, ToggleSort
+    Layout { list: bool }
+    Select { path: str }, Move { by: Step }, Escape
+    PickBooks, Dropped { files: Vec<str> }, SendPoll, StopSending, CloseSending, Again { job: u64 }
+    ToggleDest, Dest { folder: str }
+    /// `AskDelete` is about the selected book, or about all that are marked.
+    SaveCopy, AskDelete, KeepIt, Delete, WorkPoll
+    /// Marking several books. Clicks with Command or Shift start it too.
+    StartMarking, StopMarking, MarkAll, SaveMarked
+    /// Moving the marked books: the question, picking a folder, or naming a new one.
+    AskFolder, ToFolder { folder: str }, NewFolder, NameFolder { text: str }, MoveThem
+    /// Opens and closes a folder in the sidebar.
+    ToggleFolder { name: str }
+    /// On the pages of deleted books, and of books with the wrong ending.
+    BringBack { file: str }, BringAllBack, Bin { file: str }, ShowDeleted
+    Repair { path: str }, RepairAll
+    /// `AskMove` is for every book outside documents, `MoveOne` for the selected one.
+    AskMove, MoveAll, MoveOne
+    /// `AskClean` is for every identical copy. `Choose` opens the versions of one book, `Keep`
+    /// picks one of them, and `KeepOnly` deletes the others.
+    AskClean, CleanAll, Choose { path: str }, Keep { path: str }, KeepOnly, KeepBoth
+    ToggleSeries { name: str }, OpenAll { on: bool }
+    HideNotice, PutBack, ShowFile
+}
+
+@derive(Eq, Copy) pub enum Step { Left, Right, Up, Down }
+
+pub enum JobState { Waiting, Copying { sent: u64 }, Checking, Done, Skipped { why: str }, Failed { why: str, again: bool } }
+@derive(Copy, Eq) pub enum JobKind { Send, Move, Clean, Delete, Save, Repair }
+
+/// One book in the panel on the right. `path` is on the Kindle, but for `Send` it is on the Mac.
+/// `folder` is where the book goes: "documents/Kids" on the Kindle, or for `Save` a folder on the
+/// Mac. Empty means the folder chosen in the panel.
+pub struct Job {
+    kind: JobKind = .Send, path: str, name: str, title: str, author: str = "", size: u64, state: JobState = .Waiting, folder: str = "", note: str = ""
+    /// The name it gets, or its own. `make` makes the folder when it is gone. `bin` is a deleted
+    /// book's copy on the Mac, which goes to the Bin once the book is back.
+    rename: str = "", make: bool = false, bin: str = ""
+    /// For `Clean`, `path` is the copy that stays, `extras` are the ones to remove, and `each` is the size of one.
+    extras: Vec<str> = [], each: u64 = 0
+    /// For `Repair`: 0 copying to the Mac, 1 sending it under its right name, 2 deleting the old one.
+    /// `begun` is false while a step waits for the Kindle.
+    step: u64 = 0, begun: bool = false
+}
+
+/// The question in front of the window. It is about these books and no others, whatever changes behind it.
+pub enum Ask { Nothing, Delete { paths: Vec<str> }, Readable, Clean, Folder { paths: Vec<str> } }
+
+/// One series in the window. When it is open its books are `from..to` in `shown`.
+pub struct SetRow { set: u64, from: u64, to: u64, open: bool }
+
+pub enum Phase { Loading, Failed { why: str }, Ready { library: Library } }
+
+/// Saving or deleting one book. It waits its turn while `started` is false.
+pub struct Work { delete: bool, path: str, title: str, author: str = "", size: u64, to: str = "", started: bool = false, got: u64 = 0, step: str = "" }
+
+/// The message at the bottom. `file` is on the Mac; `path` is where it was on the Kindle.
+pub struct Notice { text: str, bad: bool = false, file: str = "", path: str = "" }
+
+pub struct State {
+    phase: Phase = .Loading
+    plugged: bool = false
+    /// True once this list was read from the Kindle since it was plugged in.
+    fresh: bool = false
+    /// True while the Kindle is being read, including a re-read behind a library already on screen.
+    reading: bool = false
+    /// Why the last read failed, and how many ticks to wait before the next.
+    trouble: str = "", wait: u64 = 0
+    looking: bool = false, left: u32 = 0, changes: u32 = 0, look_ticks: u64 = 0, look_wait: u64 = 0
+    query: str = "", filter: Filter = .All, sort: Sort = .Newest, sort_open: bool = false, list: bool = false
+    shown: Vec<u64> = [], shown_bytes: u64 = 0
+    selected: str = ""
+    dest: str = "Downloads", dest_open: bool = false
+    jobs: Vec<Job> = [], sending: bool = false, stopping: bool = false
+    /// Books in a row that could not be moved or cleaned up.
+    misses: u64 = 0
+    /// Whether this run looked already which books were read, so that the answers can be reused.
+    looked: bool = false
+    /// Extra copies removed in this run, and their size.
+    removed: u64 = 0, freed: u64 = 0
+    /// Whether it is known which copies were read, and how often finding out was stopped.
+    traced: bool = false, tracing: bool = false, trace_tries: u64 = 0
+    /// Choosing between versions: a book of that group, and the one to keep.
+    choosing: str = "", keep: str = ""
+    /// Marking several books: which, and the last one clicked, where a range starts. `keys` are
+    /// held down now: 1 for Command, 2 for Shift.
+    marking: bool = false, marked: Vec<str> = [], anchor: str = "", keys: u32 = 0
+    /// Where the marked books go, or the name of a new folder for them.
+    to: Option<str> = .None, naming: bool = false, new_name: str = ""
+    /// The folders shown open in the sidebar, and the books in Deleted Books on this Mac.
+    wide: Vec<str> = ["Downloads"], gone: Vec<Deleted> = []
+    /// The series shown, the names of the open ones, and how many files there are of each book in `shown`.
+    sets: Vec<SetRow> = [], open: Vec<str> = [], copies: Vec<u64> = []
+    ask: Ask = .Nothing, work: Option<Work> = .None, notice: Option<Notice> = .None
+    /// Set by the window's loop: its size, how far the books are scrolled, how tall their part is, and files held over it.
+    view: ui.Size = ui.Size { w: WINDOW_W, h: WINDOW_H }, scroll: f32 = 0.0, shelf: f32 = 0.0, over: bool = false, light: bool = false
+    /// Where the books should scroll to, for the loop to do.
+    jump: Option<f32> = .None
+    pics: Vec<Pic> = []
+    /// Goes up with every message, so the loop knows when to look for covers to load.
+    turn: u64 = 0
+}
+
+const POLL_MS: i64 = 150
+const TICK_MS: i64 = 1000
+/// Ticks between tries while a plugged-in Kindle doesn't answer, as when it is locked.
+const RETRY_TICKS: u64 = 5
+const SEARCH: str = "search"
+const NEW_NAME: str = "new-name"
+
+/// Where `draw` puts the search box.
+fn search_box() -> ui.Id { ui.key("all").child("root").child("main").child("tools").child("find").child(SEARCH) }
+
+/// Where `draw` puts the box for a new folder's name.
+fn name_box() -> ui.Id { ui.key("all").child("confirm").child("card").child("folders").child("named").child(NEW_NAME) }
+
+/// These pages have a layout of their own, without the search and without marking.
+pub fn own_page(f: Filter) -> bool { f is .Twice | .Wrong | .Deleted }
+
+fn show(mut s: State) {
+    if s.phase is .Ready { library } {
+        if s.filter is .Series { show_series(mut s); return }
+        s.shown = visible(library, s.filter, s.query, s.sort)
+        let bytes: u64 = 0
+        for i in s.shown { bytes += library.books[i].size }
+        s.shown_bytes = bytes
+    }
+}
+
+/// Lists the books of the open series. A search opens every series that has a match.
+fn show_series(mut s: State) {
+    let .Ready { library } = s.phase else { return }
+    let words = lower(s.query).split(" ")
+    let searching = !s.query.trim().is_empty()
+    let sets: Vec<SetRow> = []
+    let shown: Vec<u64> = []
+    let copies: Vec<u64> = []
+    let bytes: u64 = 0
+    for k in 0..library.sets.len() {
+        let set = library.sets[k]
+        let from = shown.len()
+        let open = searching || s.open.contains(set.name)
+        for n in 0..set.books.len() {
+            let b = library.books[set.books[n]]
+            if !open || !has_words(b, words) { continue }
+            shown.push(set.books[n])
+            copies.push(set.copies[n])
+            bytes += b.size
+        }
+        if !searching || shown.len() > from { sets.push(SetRow { set: k, from, to: shown.len(), open }) }
+    }
+    s.sets = sets
+    s.shown = shown
+    s.copies = copies
+    s.shown_bytes = bytes
+}
+
+/// Shows a changed list, keeping what is selected when it is still there.
+fn put(mut s: State, move library: Library) {
+    if !s.selected.is_empty() && find_book(library, s.selected) is .None { s.selected = "" }
+    if !s.marked.is_empty() { s.marked = still_there(library, s.marked) }
+    let gone = match s.filter {
+        .Folder { name } => { let here = false; for f in library.folders { if f.name == name { here = true } }; !here }
+        .Format { name } => !has_count(library.formats, name)
+        _ => false
+    }
+    if gone { s.filter = .All }
+    if !s.choosing.is_empty() && !still_together(library, s.choosing) {
+        // The other versions are gone: show the one that stayed.
+        s.choosing = ""
+        if find_book(library, s.keep) is .Some(_) { s.selected = own(s.keep) }
+    }
+    s.phase = .Ready { library }
+    show(mut s)
+}
+
+fn still_together(l: Library, path: str) -> bool { group_with(l, path) is .Some(_) }
+
+/// The group of versions that has this book.
+fn group_with(l: Library, path: str) -> Option<u64> {
+    let .Some(i) = find_book(l, path) else { return .None }
+    for g in 0..l.groups.len() { if l.groups[g].books.contains(i) { return .Some(g) } }
+    .None
+}
+
+/// The group the panel is about.
+pub fn State.chosen(s: State) -> Option<u64> {
+    if s.choosing.is_empty() { return .None }
+    if s.phase is .Ready { library } { group_with(library, s.choosing) } else { .None }
+}
+
+/// The version to suggest keeping.
+fn best_of(l: Library, g: u64) -> str {
+    let all = l.groups[g].books
+    let best = all[0]
+    for i in all { if better(l.books[i], l.books[best]) { best = i } }
+    own(l.books[best].path)
+}
+
+fn has_count(counts: Vec<Count>, name: str) -> bool {
+    for c in counts { if c.name == name { return true } }
+    false
+}
+
+pub fn find_book(l: Library, path: str) -> Option<u64> {
+    for i in 0..l.books.len() { if l.books[i].path == path { return .Some(i) } }
+    .None
+}
+
+pub fn State.picked(s: State) -> Option<u64> {
+    if s.selected.is_empty() { return .None }
+    if s.phase is .Ready { library } { find_book(library, s.selected) } else { .None }
+}
+
+pub fn State.count(s: State, want: JobState -> bool) -> u64 {
+    let n: u64 = 0
+    for j in s.jobs { if want(j.state) { n += 1 } }
+    n
+}
+
+/// Whether books can be sent, saved or deleted now.
+pub fn State.usable(s: State) -> bool { s.plugged && s.phase is .Ready { .. } }
+fn idle(s: State) -> bool { !s.reading && !s.sending && s.work is .None }
+
+/// While a question is open, keys and the other buttons wait.
+fn asking(s: State) -> bool { !(s.ask is .Nothing) }
+
+/// Whether it is known which copies were read. After three failed tries, go on without: a
+/// clean-up and a move look again at each book themselves.
+pub fn State.sure(s: State) -> bool { s.traced || s.trace_tries >= 3 }
+
+fn is_ready(s: State) -> bool { s.phase is .Ready { .. } }
+
+fn start_reading(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Device } {
+    if !idle(s) || !Device.start() { return }
+    s.reading = true
+    if !is_ready(s) { s.phase = .Loading }
+    cmds.after(std.time.millis(POLL_MS), .Poll)
+}
+
+fn still_there(l: Library, paths: Vec<str>) -> Vec<str> { [own(x) for x in paths if find_book(l, x) is .Some(_)] }
+
+/// What the panel says about a book that was not reached.
+fn not_done(kind: JobKind) -> str {
+    match kind { .Send => "Not sent", .Move => "Not moved", .Clean => "Not cleaned up", .Delete => "Not deleted", .Save => "Not saved", .Repair => "Not repaired" }
+}
+
+/// Starts the step a repair is at. False while the Kindle is in use.
+fn begin_repair(j: Job) -> bool needs { Device } {
+    if j.step == 0 { Device.save(j.path, j.size, Device.repair_place(j.rename)) }
+    else if j.step == 1 { Device.send(Device.repair_place(j.rename), j.folder, j.rename, false) }
+    else { Device.delete(j.path, j.size, j.title, j.author) }
+}
+
+/// Starts the next waiting book, or ends the run when none is left.
+fn next_job(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Device } {
+    for j in mut s.jobs {
+        if !(j.state is .Waiting) { continue }
+        if s.stopping { j.state = .Skipped { why: not_done(j.kind) }; continue }
+        // Everything but sending is about a book on the Kindle, which must still be there.
+        let at = if j.kind is .Send { Option<u64>.None } else if s.phase is .Ready { library } { find_book(library, j.path) } else { Option<u64>.None }
+        if !(j.kind is .Send) && at is .None { j.state = .Skipped { why: if j.kind is .Clean { "The copy to keep isn’t in documents" } else { "No longer there" } }; continue }
+        // When another job has the Kindle, the book stays waiting and is tried again shortly.
+        let started = false
+        match j.kind {
+            .Clean => {
+                let left = if s.phase is .Ready { library } { still_there(library, j.extras) } else { [] }
+                if left.is_empty() { j.state = .Skipped { why: "No extra copies left" }; continue }
+                j.size = j.each * (1 + left.len())
+                started = Device.clean(j.path, j.each, left, !s.looked)
+                if started { s.looked = true }
+            }
+            .Move => if at is .Some(i) && s.phase is .Ready { library: l } {
+                started = Device.move_book(l.books[i], j.folder, !s.looked)
+                if started { s.looked = true }
+            }
+            .Send => {
+                let folder = if !j.folder.is_empty() { own(j.folder) } else { on_kindle_at(s.dest) }
+                started = Device.send(j.path, folder, j.rename, j.make)
+            }
+            .Delete => started = Device.delete(j.path, j.size, j.title, j.author)
+            .Save => {
+                // Named only now, so that two books with one name never share a file.
+                let to = Device.fresh_name(j.folder, j.name)
+                if to.is_empty() { j.state = .Failed { why: "Couldn’t save there. Choose another folder.", again: false }; continue }
+                started = Device.save(j.path, j.size, to)
+            }
+            .Repair => {
+                // The old one goes only while the repaired one is on the list.
+                if j.step == 2 && !(s.phase is .Ready { library: m } && find_book(m, "${j.folder}/${j.rename}") is .Some(_)) { j.step = 0 }
+                started = begin_repair(j)
+                j.begun = started
+            }
+        }
+        if started { j.state = .Copying { sent: 0 } }
+        cmds.after(std.time.millis(POLL_MS), .SendPoll)
+        return
+    }
+    s.sending = false
+    s.stopping = false
+    s.dest_open = false
+    s.look_wait = 0
+    let failed = s.count({ j => j is .Failed { .. } }) > 0
+    // A copy that stopped part way may have left something: see what is really there.
+    if s.count({ j => j is .Failed { again, .. } && again }) > 0 || (failed && !(s.run() is .Send | .Save)) { s.fresh = false; s.wait = 0 }
+    if s.run() is .Save {
+        let last = ""
+        for j in s.jobs { if j.state is .Done { last = own(j.note) } }
+        if !last.is_empty() { s.notice = .Some(Notice { text: "${books_text(s.count({ j => j is .Done }))} saved on this Mac.", file: last }) }
+    }
+}
+
+/// How one book is getting on: still busy, or how it ended.
+enum Turn { Busy { state: JobState }, Ended { state: JobState, changed: bool } }
+
+/// Follows saving or deleting. A copy of the book is made and checked first in both.
+fn turn_of_work(mut j: Job) -> Turn needs { Device } {
+    match Device.working() {
+        .Copying { got } => .Busy { state: .Copying { sent: got } }
+        .Checking => .Busy { state: .Checking }
+        .Deleting => .Busy { state: .Checking }
+        .Done { at } => { if j.kind is .Save { j.note = at }; .Ended { state: .Done, changed: !(j.kind is .Save) } }
+        .Failed { why } => .Ended { state: .Failed { why, again: true }, changed: false }
+    }
+}
+
+fn turn_of_sending(j: Job) -> Turn needs { Device } {
+    match Device.sending() {
+        .Copying { sent } => .Busy { state: .Copying { sent } }
+        .Checking => .Busy { state: .Checking }
+        .Done => .Ended { state: .Done, changed: true }
+        .Duplicate => .Ended { state: .Skipped { why: if j.kind is .Repair { "A book with the right name is already in that folder" } else { "Already on your Kindle" } }, changed: false }
+        .NameTaken => .Ended { state: .Failed { why: "Not sent. A different file with this name is already in that folder.", again: false }, changed: false }
+        .Failed { why, again } => .Ended { state: .Failed { why, again }, changed: false }
+    }
+}
+
+/// A repair takes three steps, each checked: a copy on the Mac, that copy sent under the right
+/// name, and only then the old one saved in Deleted Books and removed.
+fn turn_of_repair(mut j: Job) -> Turn needs { Device } {
+    if !j.begun { j.begun = begin_repair(j); return .Busy { state: if j.step == 0 { .Copying { sent: 0 } } else { .Checking } } }
+    if j.step == 0 {
+        return match Device.working() {
+            .Done { at } => {
+                if Device.repair_ready(at) { j.step = 1; j.begun = false; .Busy { state: .Checking } }
+                else { Device.repair_done(j.rename); .Ended { state: .Skipped { why: "Left alone: inside, this isn’t the kind of book its name says" }, changed: false } }
+            }
+            .Failed { why } => .Ended { state: .Failed { why, again: true }, changed: false }
+            .Copying { got } => .Busy { state: .Copying { sent: got } }
+            _ => .Busy { state: .Checking }
+        }
+    }
+    if j.step == 1 {
+        return match move turn_of_sending(j) {
+            .Busy { .. } => .Busy { state: .Checking }
+            .Ended { state, changed } => {
+                if state is .Done { j.step = 2; j.begun = false; Device.repair_done(j.rename); .Busy { state: .Checking } }
+                else {
+                    if state is .Skipped { .. } { Device.repair_done(j.rename) }
+                    .Ended { state, changed }
+                }
+            }
+        }
+    }
+    match move turn_of_work(mut j) {
+        .Busy { .. } => .Busy { state: .Checking }
+        .Ended { state, changed } => .Ended { state, changed }
+    }
+}
+
+fn poll_job(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Device } {
+    let changed = false
+    let deleted = false
+    let moved = ""
+    for j in mut s.jobs {
+        if !(j.state is .Copying { .. } | .Checking) { continue }
+        let kind = j.kind
+        let turn: Turn = match kind {
+            .Clean => match Device.cleaning() {
+                .Busy { got } => .Busy { state: .Copying { sent: got } }
+                .Done { removed, differ, read } => {
+                    s.removed += removed
+                    s.freed += removed * j.each
+                    let stay = if differ > 0 { "Not identical, so both copies stay" } else { "A copy you’ve read stays" }
+                    j.note = if removed == 0 { own(stay) } else { "${extras_text(removed)} deleted${if differ + read > 0 { ", ${differ + read} kept" } else { "" }}" }
+                    .Ended { state: if removed == 0 { .Skipped { why: stay } } else { .Done }, changed: removed + differ > 0 }
+                }
+                .Failed { why, again, removed } => {
+                    s.removed += removed
+                    s.freed += removed * j.each
+                    .Ended { state: .Failed { why, again }, changed: removed > 0 }
+                }
+            }
+            .Move => match Device.moving() {
+                .Busy { got } => .Busy { state: .Copying { sent: got / 2 } }
+                .Done => { if s.selected == j.path { moved = "${j.folder}/${j.name}" }; .Ended { state: .Done, changed: true } }
+                .Stays { why } => { j.note = own(why); .Ended { state: .Skipped { why }, changed: false } }
+                .Failed { why, again } => .Ended { state: .Failed { why, again }, changed: false }
+            }
+            .Send => turn_of_sending(j)
+            .Repair => {
+                let was = j.step
+                let now = turn_of_repair(mut j)
+                // The repaired one goes on the list before the old one is touched.
+                if was == 1 && j.step == 2 { changed = true }
+                now
+            }
+            _ => turn_of_work(mut j)
+        }
+        match move turn {
+            .Busy { state } => { j.state = state; if changed { break }; cmds.after(std.time.millis(POLL_MS), .SendPoll); return }
+            .Ended { state, changed: c } => { j.state = state; changed = changed || c }
+        }
+        if j.state is .Done {
+            s.misses = 0
+            deleted = kind is .Delete | .Repair
+            if !j.bin.is_empty() { let _ = Device.bin(j.bin); deleted = true }
+        }
+        if j.state is .Failed { again, .. } && !(kind is .Send) {
+            // What was found out about reading may be about another connection.
+            s.looked = false
+            if again { s.misses += 1 }
+            // Unplugged, or locked: the rest would only fail too.
+            if !Device.plugged() || s.misses >= 2 { s.stopping = true }
+        }
+        break
+    }
+    if !moved.is_empty() { s.selected = moved }
+    if deleted { s.gone = Device.deleted() }
+    if changed { put(mut s, Device.library()) }
+    for j in s.jobs { if j.state is .Copying { .. } | .Checking { cmds.after(std.time.millis(POLL_MS), .SendPoll); return } }
+    next_job(mut s, mut cmds)
+}
+
+fn go(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Device } {
+    if !s.sending && !s.jobs.is_empty() {
+        s.sending = true
+        s.looked = false
+        next_job(mut s, mut cmds)
+    }
+}
+
+/// What the panel is about. A clean-up can move some books first.
+pub fn State.run(s: State) -> JobKind {
+    for j in s.jobs { if j.kind is .Clean { return .Clean } }
+    if s.jobs.is_empty() { .Send } else { s.jobs[0].kind }
+}
+pub fn State.cleans(s: State) -> bool { s.run() is .Clean }
+pub fn State.moves(s: State) -> bool { s.run() is .Move }
+
+pub fn extras_text(n: u64) -> str { if n == 1 { "1 extra copy" } else { "${count_text(n)} extra copies" } }
+
+fn start_cleaning(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Device } {
+    let jobs: Vec<Job> = []
+    if s.phase is .Ready { library } {
+        for c in library.copies {
+            let b = library.books[c.keep]
+            let path = own(b.path)
+            if b.outside {
+                // The copy that stays goes where the Kindle shows it first.
+                let folder = on_kindle_at(folder_for(b))
+                path = "$folder/${b.name}"
+                jobs.push(Job { kind: .Move, path: own(b.path), name: own(b.name), title: own(b.title), size: b.size, folder })
+            }
+            let extras: Vec<str> = [own(library.books[i].path) for i in c.extras]
+            jobs.push(Job { kind: .Clean, path, name: own(b.name), title: own(b.title), size: b.size * (1 + c.extras.len()), extras, each: b.size })
+        }
+    }
+    s.removed = 0
+    s.freed = 0
+    run_jobs(mut s, move jobs, mut cmds)
+}
+
+/// Starts a new run in the panel, in place of whatever the panel showed.
+fn run_jobs(mut s: State, move jobs: Vec<Job>, mut cmds: ui.Cmds<Msg>) needs { Device } {
+    s.jobs = jobs
+    s.misses = 0
+    s.notice = .None
+    s.choosing = ""
+    if !(s.run() is .Move && s.jobs.len() == 1) { s.selected = "" }
+    stop_marking(mut s)
+    go(mut s, mut cmds)
+}
+
+/// One job for each of these books on the list.
+fn jobs_for(s: State, kind: JobKind, paths: Vec<str>, folder: str) -> Vec<Job> {
+    let out: Vec<Job> = []
+    if s.phase is .Ready { library } {
+        for x in paths {
+            if find_book(library, x) is .Some(i) {
+                let b = library.books[i]
+                out.push(Job { kind, path: own(b.path), name: own(b.name), title: own(b.title), author: own(b.author), size: b.size, folder: own(folder) })
+            }
+        }
+    }
+    out
+}
+
+/// Where a book from outside documents goes, or where an unfinished move was taking a book.
+fn way_of(b: Book) -> str { if b.goes.is_empty() { on_kindle_at(folder_for(b)) } else { own(b.goes) } }
+
+/// Makes these books readable, each in the folder that suits it.
+fn start_moving(mut s: State, books: Vec<u64>, mut cmds: ui.Cmds<Msg>) needs { Device } {
+    let jobs: Vec<Job> = []
+    if s.phase is .Ready { library } {
+        for i in books {
+            let b = library.books[i]
+            jobs.push(Job { kind: .Move, path: own(b.path), name: own(b.name), title: own(b.title), size: b.size, folder: way_of(b) })
+        }
+    }
+    run_jobs(mut s, move jobs, mut cmds)
+}
+
+/// Whether a book has to stay: in documents, the Kindle would lose its reading place or notes.
+pub fn must_stay(b: Book) -> bool { b.read > 0 && !b.outside }
+
+/// Which of these books can move to `folder`: not the ones that must stay, nor the ones in it already.
+pub fn can_go(l: Library, paths: Vec<str>, folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in paths {
+        if find_book(l, x) is .Some(i) && !must_stay(l.books[i]) && (l.books[i].outside || lower(l.books[i].folder) != lower(folder)) { out.push(own(x)) }
+    }
+    out
+}
+
+/// The folder picked for the marked books, or the new one when its name can be used.
+pub fn State.target(s: State) -> Option<str> {
+    if s.naming { return if is_folder_name(s.new_name) { .Some(own(s.new_name.trim())) } else { .None } }
+    if s.to is .Some(x) { .Some(own(x)) } else { .None }
+}
+
+/// The marked books that a search or another page hides now.
+pub fn State.unseen(s: State) -> u64 {
+    let n = s.marked.len()
+    if s.phase is .Ready { library } { for i in s.shown { if s.marked.contains(library.books[i].path) { n -= 1 } } }
+    n
+}
+
+fn all_marked(s: State) -> bool { !s.shown.is_empty() && s.marked.len() - s.unseen() == s.shown.len() }
+
+/// Whether books on this page can be marked now.
+fn can_mark(s: State) -> bool { is_ready(s) && !own_page(s.filter) && !s.sending && !asking(s) }
+
+fn start_marking(mut s: State) {
+    if s.marking || !can_mark(s) { return }
+    s.marking = true
+    s.marked = if s.selected.is_empty() { [] } else { [own(s.selected)] }
+    s.anchor = own(s.selected)
+    s.selected = ""
+    s.choosing = ""
+    s.jobs = []
+}
+
+fn stop_marking(mut s: State) { s.marking = false; s.marked = []; s.anchor = "" }
+
+/// A click while marking: turns one book on or off, or with Shift marks all from the last one to it.
+fn mark(mut s: State, path: str) {
+    let from: Option<u64> = .None
+    let to: Option<u64> = .None
+    let range: Vec<str> = []
+    if s.phase is .Ready { library } {
+        for k in 0..s.shown.len() {
+            let x = library.books[s.shown[k]].path
+            if x == s.anchor { from = .Some(k) }
+            if x == path { to = .Some(k) }
+        }
+        if s.keys / 2 % 2 == 1 && from is .Some(a) && to is .Some(b) {
+            for k in std.num.min(a, b)..std.num.max(a, b) + 1 { range.push(own(library.books[s.shown[k]].path)) }
+        }
+    }
+    if !range.is_empty() { for x in range { if !s.marked.contains(x) { s.marked.push(own(x)) } }; return }
+    s.anchor = own(path)
+    if s.marked.contains(path) { s.marked = [own(x) for x in s.marked if x != path] } else { s.marked.push(own(path)) }
+}
+
+/// Sends a deleted book back to where it was. Its copy on the Mac then goes to the Mac's Bin.
+fn back_job(file: str, path: str, title: str) -> Job needs { Device } {
+    let name = file_name(path)
+    // One of unknown origin goes where books usually go.
+    let folder = if path.is_empty() { "documents/Downloads" } else { parent_of(path) }
+    if name.is_empty() { name = file_name(file) }
+    Job { path: own(file), name: own(name), title: own(title), size: Device.file_size(file), make: lower(folder) == "documents" || lower(folder).starts_with(DOCUMENTS), folder, rename: name, bin: own(file) }
+}
+
+/// The books that can be repaired without a question: read by nobody, and not here under a right name.
+pub fn repairable(l: Library) -> Vec<u64> { [i for i in l.wrong if l.books[i].read == 0 && spare_of(l, i) is .None] }
+
+fn repair_jobs(l: Library, books: Vec<u64>) -> Vec<Job> {
+    let out: Vec<Job> = []
+    for i in books {
+        let b = l.books[i]
+        out.push(Job { kind: .Repair, path: own(b.path), name: own(b.name), title: own(b.title), author: own(b.author), size: b.size, folder: parent_of(b.path), rename: right_name(b) })
+    }
+    out
+}
+
+/// Sending waits for anything else to end, so the panel is about one thing at a time.
+fn can_send(mut s: State) -> bool {
+    if s.sending && !(s.run() is .Send) {
+        let what = match s.run() { .Clean => "the clean-up is done", .Move => "the books are moved", .Delete => "the books are deleted", .Save => "the books are saved", _ => "the books are repaired" }
+        s.notice = .Some(Notice { text: "Wait until $what, then send these.", bad: true })
+        return false
+    }
+    s.usable()
+}
+
+fn add_jobs(mut s: State, move files: Vec<str>, mut cmds: ui.Cmds<Msg>) needs { Device } {
+    if !s.sending { s.jobs = [] }
+    for path in move files {
+        let name = file_name(path)
+        let size = Device.file_size(path)
+        let known = if s.phase is .Ready { library } { library.has_file(name, size) } else { false }
+        let title = Book.new(Found { path: "documents/$name", size }, .None, Inside {}).title
+        let state: JobState = if known { .Skipped { why: "Already on your Kindle" } } else { .Waiting }
+        s.jobs.push(Job { path, name, title, size, state })
+    }
+    go(mut s, mut cmds)
+}
+
+/// Starts the saving or deleting that waits, or follows the one under way.
+fn poll_work(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Device } {
+    let taken = std.mem.replace(mut s.work, Option<Work>.None)
+    let .Some(w) = move taken else { return }
+    if !w.started {
+        w.started = if w.delete { Device.delete(w.path, w.size, w.title, w.author) } else { Device.save(w.path, w.size, w.to) }
+    } else {
+        match Device.working() {
+            .Copying { got } => { w.got = got; w.step = "" }
+            .Checking => w.step = "Checking the copy…"
+            .Deleting => w.step = "Deleting…"
+            .Done { at } => {
+                s.work = .None
+                s.look_wait = 0
+                s.notice = .Some(if w.delete { Notice { text: "Deleted “${cut(w.title, 40)}”. A copy is on this Mac.", file: at, path: own(w.path) } } else { Notice { text: "Saved “${cut(w.title, 40)}” on this Mac.", file: at } })
+                if w.delete { s.gone = Device.deleted(); put(mut s, Device.library()) }
+                return
+            }
+            .Failed { why } => {
+                s.work = .None
+                s.notice = .Some(Notice { text: why, bad: true })
+                s.fresh = false
+                return
+            }
+        }
+    }
+    s.work = .Some(w)
+    cmds.after(std.time.millis(POLL_MS), .WorkPoll)
+}
+
+fn new_work(mut s: State, move w: Work, mut cmds: ui.Cmds<Msg>) needs { Device } {
+    s.work = .Some(w)
+    s.notice = .None
+    poll_work(mut s, mut cmds)
+}
+
+/// Keeps up with the Kindle being plugged in, unplugged, locked and unlocked, and with covers.
+fn tick(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Device } {
+    let now = Device.plugged()
+    if now != s.plugged { s.plugged = now; s.fresh = false; s.wait = 0; s.look_wait = 0; s.trouble = ""; s.looked = false }
+    if !now && !s.reading && !is_ready(s) { s.phase = .Failed { why: "No Kindle found. Plug it in, then unlock its screen." } }
+    if s.wait > 0 { s.wait -= 1 }
+    if s.look_wait > 0 { s.look_wait -= 1 }
+    if now && !s.fresh && s.wait == 0 { start_reading(mut s, mut cmds) }
+    if s.tracing {
+        match Device.tracing() {
+            .Busy => {}
+            .Done => { s.tracing = false; s.traced = true; put(mut s, Device.library()) }
+            // Something else needed the Kindle; that is not a failed try.
+            .Aside => { s.tracing = false; s.look_wait = 2 }
+            .Stopped => { s.tracing = false; s.trace_tries += 1; s.look_wait = 2 }
+        }
+    } else if now && s.fresh && idle(s) && !s.looking && !s.sure() && s.look_wait == 0 { trace(mut s) }
+    if s.looking {
+        s.left = Device.left()
+        s.look_ticks += 1
+        let n = Device.changes()
+        let done = !Device.looking()
+        if n != s.changes {
+            s.changes = n
+            // Covers appear as they come. Titles change the order, so they come in larger steps.
+            if done || s.look_ticks % 20 == 0 { put(mut s, Device.library()) }
+            else {
+                let phase = std.mem.replace(mut s.phase, Phase.Loading)
+                s.phase = match move phase {
+                    .Ready { library } => {
+                        let l = library
+                        for b in mut l.books { if !b.cover && Device.has_cover(b.key) { b.cover = true } }
+                        .Ready { library: l }
+                    }
+                    .Loading => .Loading
+                    .Failed { why } => .Failed { why }
+                }
+            }
+        }
+        if done { s.looking = false; s.look_wait = 3 }
+    } else if now && s.fresh && idle(s) && s.sure() && s.look_wait == 0 {
+        s.left = Device.look()
+        s.looking = s.left > 0
+        s.look_ticks = 0
+        if !s.looking { s.look_wait = 30 }
+    }
+    cmds.after(std.time.millis(TICK_MS), .Tick)
+}
+
+/// Finds out which books were read or written on: all of them, since any can be moved or deleted.
+fn trace(mut s: State) needs { Device } {
+    let paths: Vec<str> = []
+    if s.phase is .Ready { library } { for b in library.books { paths.push(own(b.path)) } }
+    if paths.is_empty() { s.traced = true } else { s.tracing = Device.trace(paths) }
+}
+
+fn select(mut s: State, path: str) {
+    s.choosing = ""
+    s.selected = own(path)
+    if !s.sending { s.jobs = [] }
+}
+
+/// Deletes one book with a word at the bottom of the window, or several with a list in the panel.
+fn delete_books(mut s: State, paths: Vec<str>, mut cmds: ui.Cmds<Msg>) needs { Device } {
+    let jobs = jobs_for(s, .Delete, paths, "")
+    if jobs.is_empty() { return }
+    if jobs.len() > 1 { run_jobs(mut s, move jobs, mut cmds); return }
+    let j = jobs[0]
+    let w = Work { delete: true, path: own(j.path), title: own(j.title), author: own(j.author), size: j.size }
+    stop_marking(mut s)
+    new_work(mut s, move w, mut cmds)
+}
+
+pub fn on_msg(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { Device, ui.desktop.Host } {
+    let before = shelf_w(s)
+    let out = act_on(mut s, move msg, move cmds)
+    if shelf_w(s) != before { hold(mut s, before) }
+    move out
+}
+
+fn act_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { Device, ui.desktop.Host } {
+    s.turn += 1
+    match move msg {
+        .Open => {
+            s.gone = Device.deleted()
+            if Device.load() { put(mut s, Device.library()) }
+            tick(mut s, mut cmds)
+        }
+        .Tick => tick(mut s, mut cmds)
+        .Refresh => { s.fresh = false; s.wait = 0; s.trouble = ""; if Device.plugged() { start_reading(mut s, mut cmds) } }
+        .Poll => match Device.poll() {
+            .Busy => cmds.after(std.time.millis(POLL_MS), .Poll)
+            .Failed { why } => {
+                s.reading = false
+                s.wait = RETRY_TICKS
+                s.trouble = own(why)
+                // Keep showing the books that are known; otherwise say what to do.
+                if !is_ready(s) { s.phase = .Failed { why } }
+            }
+            .Done { library } => {
+                s.reading = false
+                s.fresh = true
+                s.traced = false
+                s.trace_tries = 0
+                s.trouble = ""
+                s.look_wait = 0
+                put(mut s, move library)
+            }
+        }
+        .Search { text } => { s.query = text; if own_page(s.filter) { s.filter = .All }; s.jump = .Some(0.0); show(mut s) }
+        .FocusSearch => if !asking(s) { if own_page(s.filter) { s.filter = .All; show(mut s) }; cmds.focus(search_box()) }
+        .Show { filter } => {
+            s.filter = filter
+            s.choosing = ""
+            if own_page(s.filter) { s.query = ""; stop_marking(mut s) }
+            if s.filter is .Deleted { s.gone = Device.deleted(); s.selected = "" }
+            s.jump = .Some(0.0)
+            show(mut s)
+        }
+        .Order { sort } => { s.sort = sort; s.sort_open = false; s.jump = .Some(0.0); show(mut s) }
+        .ToggleSort => s.sort_open = !s.sort_open
+        .Layout { list } => { s.list = list; s.jump = .Some(0.0) }
+        .Select { path } => if s.marking || (s.keys > 0 && can_mark(s)) { start_marking(mut s); mark(mut s, path) } else if s.selected == path { select(mut s, "") } else { select(mut s, path) }
+        .Move { by } => if !asking(s) && !s.marking && step(s, by) is .Some(next) {
+            if s.phase is .Ready { library } { let path = own(library.books[next].path); select(mut s, path) }
+            s.jump = .Some(reveal(s) ?? s.scroll)
+        }
+        .Escape => {
+            if asking(s) { if s.naming { s.naming = false } else { s.ask = .Nothing } }
+            else if s.sort_open || s.dest_open { s.sort_open = false; s.dest_open = false }
+            else if s.notice is .Some(_) { s.notice = .None }
+            else if !s.query.is_empty() { s.query = ""; show(mut s) }
+            else if s.marking { stop_marking(mut s) }
+            else if !s.sending && !s.jobs.is_empty() { s.jobs = [] }
+            else if !s.choosing.is_empty() { s.choosing = "" }
+            else { select(mut s, "") }
+        }
+        .PickBooks => if can_send(mut s) && !asking(s) {
+            let options = ui.desktop.OpenFileOptions {
+                title: .Some("Choose books to send"), prompt: .Some("Send"), allows_multiple: true
+                allowed_extensions: ["epub", "azw3", "azw", "kfx", "mobi", "prc", "pdf", "txt"]
+            }
+            match try ui.desktop.open_files(options) {
+                .Ok(.Some(files)) => add_jobs(mut s, move files, mut cmds)
+                .Ok(.None) => {}
+                .Err(_) => s.notice = .Some(Notice { text: "Couldn’t open the file chooser.", bad: true })
+            }
+        }
+        .Dropped { files } => if can_send(mut s) { s.ask = .Nothing; stop_marking(mut s); add_jobs(mut s, move files, mut cmds) } else if !s.usable() { s.notice = .Some(Notice { text: "Plug in your Kindle and unlock it, then drop the books again.", bad: true }) }
+        .SendPoll => if s.sending { poll_job(mut s, mut cmds) }
+        .StopSending => s.stopping = true
+        .CloseSending => if !s.sending { s.jobs = [] }
+        .Again { job } => if s.usable() && job < s.jobs.len() && s.jobs[job].state is .Failed { again, .. } && again {
+            s.jobs[job].state = .Waiting
+            go(mut s, mut cmds)
+        }
+        .ToggleDest => s.dest_open = !s.dest_open
+        .Dest { folder } => { s.dest = folder; s.dest_open = false }
+        .SaveCopy => if s.usable() && idle(s) && s.picked() is .Some(i) && s.phase is .Ready { library } {
+            let b = library.books[i]
+            let options = ui.desktop.SaveFileOptions { title: .Some("Save a copy of this book"), prompt: .Some("Save"), default_name: .Some(own(b.name)) }
+            let w = Work { delete: false, path: own(b.path), title: own(b.title), author: own(b.author), size: b.size }
+            match try ui.desktop.save_file(options) {
+                .Ok(.Some(to)) => { w.to = to; new_work(mut s, move w, mut cmds) }
+                .Ok(.None) => {}
+                .Err(_) => s.notice = .Some(Notice { text: "Couldn’t open the file chooser.", bad: true })
+            }
+        }
+        .AskDelete => if s.usable() && idle(s) && !asking(s) {
+            if s.marking { if !s.marked.is_empty() { s.ask = .Delete { paths: s.marked.clone() } } }
+            else if s.picked() is .Some(_) { s.ask = .Delete { paths: [own(s.selected)] } }
+        }
+        .KeepIt => { s.ask = .Nothing; s.naming = false }
+        .AskMove => if s.usable() && idle(s) && !asking(s) && s.phase is .Ready { library } && !library.to_move.is_empty() { s.ask = .Readable }
+        .MoveAll => if s.ask is .Readable {
+            s.ask = .Nothing
+            if s.usable() && idle(s) && s.phase is .Ready { library } { let all = library.to_move.clone(); start_moving(mut s, all, mut cmds) }
+        }
+        .AskClean => if s.usable() && idle(s) && !asking(s) && s.sure() && s.phase is .Ready { library } && library.extra > 0 { s.ask = .Clean }
+        .CleanAll => if s.ask is .Clean {
+            s.ask = .Nothing
+            if s.usable() && idle(s) { start_cleaning(mut s, mut cmds) }
+        }
+        .StartMarking => start_marking(mut s)
+        .StopMarking => stop_marking(mut s)
+        .MarkAll => if can_mark(s) {
+            start_marking(mut s)
+            let every: Vec<str> = []
+            if s.phase is .Ready { library } { for i in s.shown { every.push(own(library.books[i].path)) } }
+            if all_marked(s) { s.marked = [own(x) for x in s.marked if !every.contains(x)] }
+            else { for x in every { if !s.marked.contains(x) { s.marked.push(own(x)) } } }
+        }
+        .AskFolder => if s.usable() && idle(s) && !asking(s) && !s.marked.is_empty() {
+            s.to = .None
+            s.naming = false
+            s.new_name = ""
+            s.ask = .Folder { paths: s.marked.clone() }
+        }
+        .ToFolder { folder } => { s.to = .Some(folder); s.naming = false }
+        .NewFolder => if s.ask is .Folder { .. } { s.naming = true; s.to = .None; cmds.focus(name_box()) }
+        .NameFolder { text } => s.new_name = text
+        .MoveThem => if s.usable() && idle(s) && s.sure() && s.target() is .Some(folder) {
+            let going: Vec<str> = []
+            if s.ask is .Folder { paths } && s.phase is .Ready { library } { going = can_go(library, paths, folder) }
+            if !going.is_empty() {
+                s.ask = .Nothing
+                s.naming = false
+                let jobs = jobs_for(s, .Move, going, on_kindle_at(folder))
+                run_jobs(mut s, move jobs, mut cmds)
+            }
+        }
+        .SaveMarked => if s.usable() && idle(s) && !asking(s) && !s.marked.is_empty() {
+            let options = ui.desktop.OpenFileOptions { title: .Some("Choose a folder for the copies"), prompt: .Some("Save here"), can_choose_files: false, can_choose_directories: true }
+            match try ui.desktop.open_files(options) {
+                .Ok(.Some(places)) => if !places.is_empty() { let jobs = jobs_for(s, .Save, s.marked, places[0]); run_jobs(mut s, move jobs, mut cmds) }
+                .Ok(.None) => {}
+                .Err(_) => s.notice = .Some(Notice { text: "Couldn’t open the folder chooser.", bad: true })
+            }
+        }
+        .ToggleFolder { name } => if s.wide.contains(name) { s.wide = [own(x) for x in s.wide if x != name] } else { s.wide.push(name) }
+        .BringBack { file } => if s.usable() && idle(s) && !asking(s) {
+            let jobs: Vec<Job> = []
+            for d in s.gone { if d.file == file { jobs.push(back_job(d.file, d.path, d.book.title)) } }
+            if !jobs.is_empty() { run_jobs(mut s, move jobs, mut cmds) }
+        }
+        .BringAllBack => if s.usable() && idle(s) && !asking(s) && !s.gone.is_empty() {
+            let jobs: Vec<Job> = []
+            for d in s.gone { jobs.push(back_job(d.file, d.path, d.book.title)) }
+            run_jobs(mut s, move jobs, mut cmds)
+        }
+        .Bin { file } => if idle(s) && !asking(s) {
+            let title = ""
+            for d in s.gone { if d.file == file { title = own(d.book.title) } }
+            if !title.is_empty() {
+                let ok = Device.bin(file)
+                s.notice = .Some(if ok { Notice { text: "“${cut(title, 40)}” is in the Mac’s Bin." } } else { Notice { text: "Couldn’t move “${cut(title, 40)}” to the Bin.", bad: true } })
+                s.gone = Device.deleted()
+            }
+        }
+        .ShowDeleted => if !s.gone.is_empty() { let _ = try ui.desktop.reveal_file(s.gone[0].file) }
+        .Repair { path } => if s.usable() && idle(s) && !asking(s) && s.phase is .Ready { library } && find_book(library, path) is .Some(i) && is_mislabelled(library.books[i]) && spare_of(library, i) is .None {
+            let jobs = repair_jobs(library, [i])
+            run_jobs(mut s, move jobs, mut cmds)
+        }
+        .RepairAll => if s.usable() && idle(s) && !asking(s) && s.sure() && s.phase is .Ready { library } {
+            let jobs = repair_jobs(library, repairable(library))
+            if !jobs.is_empty() { run_jobs(mut s, move jobs, mut cmds) }
+        }
+        .Choose { path } => if !s.sending && !asking(s) && s.phase is .Ready { library } && group_with(library, path) is .Some(g) {
+            let best = best_of(library, g)
+            select(mut s, "")
+            s.keep = best
+            s.choosing = path
+        }
+        .Keep { path } => if s.work is .None { s.keep = path }
+        .KeepBoth => s.choosing = ""
+        .KeepOnly => if s.usable() && idle(s) && s.sure() && !asking(s) && s.chosen() is .Some(g) && s.phase is .Ready { library } {
+            let others: Vec<str> = []
+            let here = false
+            for i in library.groups[g].books {
+                let b = library.books[i]
+                if b.path == s.keep { here = true } else { others.push(own(b.path)) }
+            }
+            // One version always stays.
+            if here && !others.is_empty() {
+                s.choosing = own(s.keep)
+                delete_books(mut s, others, mut cmds)
+                if others.len() > 1 { s.selected = own(s.keep) }
+            }
+        }
+        .ToggleSeries { name } => {
+            if s.open.contains(name) { s.open = [own(x) for x in s.open if x != name] } else { s.open.push(name) }
+            show(mut s)
+        }
+        .OpenAll { on } => {
+            let open: Vec<str> = []
+            if on && s.phase is .Ready { library } { for x in library.sets { open.push(own(x.name)) } }
+            s.open = open
+            show(mut s)
+        }
+        .MoveOne => if s.usable() && idle(s) && s.picked() is .Some(i) && s.phase is .Ready { library } && (library.books[i].pending || (library.books[i].outside && !shown_elsewhere(library, i))) {
+            start_moving(mut s, [i], mut cmds)
+        }
+        .Delete => if s.ask is .Delete { paths } {
+            let these = paths.clone()
+            // Several books wait until it is known which were read, as the question says.
+            if s.usable() && idle(s) && (these.len() == 1 || s.sure()) {
+                s.ask = .Nothing
+                delete_books(mut s, these, mut cmds)
+            }
+        }
+        .WorkPoll => poll_work(mut s, mut cmds)
+        .HideNotice => s.notice = .None
+        .PutBack => if s.usable() && idle(s) && s.notice is .Some(n) && !n.path.is_empty() {
+            let job = back_job(n.file, n.path, Book.new(Found { path: own(n.path), size: 0 }, .None, Inside {}).title)
+            run_jobs(mut s, [job], mut cmds)
+        }
+        .ShowFile => if s.notice is .Some(n) && !n.file.is_empty() { let _ = try ui.desktop.reveal_file(n.file) }
+    }
+    move cmds
+}

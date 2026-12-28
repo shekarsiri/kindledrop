@@ -1,0 +1,213 @@
+/// Reads titles and authors out of file names. Pure text work.
+namespace kindledrop_blood
+
+pub struct Name { title: str, author: str = "", series: str = "", number: u32 = 0 }
+
+/// ASCII-only lower case; other characters pass through unchanged.
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 97 && c <= 122 { c - 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+/// An owned copy. Blood 0.0.25 treats `s.clone()` of a parameter as still borrowed.
+fn own(s: str) -> str { s[0..s.len()].clone() }
+
+/// Where `part` first starts in `s`, at or after `from`.
+fn find_at(s: str, part: str, from: u64) -> Option<u64> {
+    let at = s.find_from(part, from) ?? s.len()
+    if at < s.len() { .Some(at) } else { .None }
+}
+
+/// Where `part` last starts in `s`.
+fn last_find(s: str, part: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from: u64 = 0
+    while from < s.len() {
+        let at = s.find_from(part, from) ?? s.len()
+        if at < s.len() { found = .Some(at) }
+        from = at + 1
+    }
+    found
+}
+
+/// True for the "1" in "Dune (1).epub", which marks a copy and not an author.
+fn is_number(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 48 || s.byte(i) > 57 { return false } }
+    !s.is_empty()
+}
+
+fn number_of(s: str) -> u32 {
+    let n: u32 = 0
+    if !is_number(s) || s.len() > 6 { return 0 }
+    for i in 0..s.len() { n = n * 10 + (s.byte(i) - 48).to_u32() }
+    n
+}
+
+fn count_byte(s: str, c: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == c { n += 1 } }
+    n
+}
+
+/// True for store codes such as "B00ABCDEFG", which end some names after a "_" or a space.
+fn is_code(s: str) -> bool {
+    if s.len() < 10 { return false }
+    let digits: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let digit = c >= 48 && c <= 57
+        if !digit && !(c >= 65 && c <= 90) { return false }
+        if digit { digits += 1 }
+    }
+    digits > 0 && digits < s.len()
+}
+
+/// Some tools write "'" and ":" as "_": "Valentine_s Day", "Operation_ Paper Boat".
+fn mend_underscores(s: str) -> str {
+    let spaced = s.contains(" ")
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != 95 { out.push_byte(c); continue }
+        let next = if i + 1 < s.len() { s.byte(i + 1) } else { 32u8 }
+        let after = if i + 2 < s.len() { s.byte(i + 2) } else { 32u8 }
+        if !spaced { out.push_byte(32) }
+        else if next == 32 { out.push_byte(58) }
+        else if after == 32 && (next == 115 || next == 116 || next == 109 || next == 100) { out.push_byte(39) }
+        else { out.push_byte(58); out.push_byte(32) }
+    }
+    out.to_str() ?? own(s)
+}
+
+/// Drops site tags, store codes and a stray ")" from the end of a name.
+fn tidy(stem: str) -> str {
+    let s = own(stem.trim())
+    if s.ends_with("_sample") { s = own(s[0..s.len() - 7]) }
+    if last_find(s, "_") is .Some(at) && is_code(s[at + 1..s.len()]) { s = own(s[0..at]) }
+    if last_find(s, " ") is .Some(at) && is_code(s[at + 1..s.len()]) { s = own(s[0..at].trim()) }
+    while s.ends_with(")") {
+        let .Some(open) = last_find(s, "(") else { break }
+        if lower(s[open..s.len()]).contains("-lib") { s = own(s[0..open].trim()) }
+        else if count_byte(s, 41) > count_byte(s, 40) { s = own(s[0..s.len() - 1].trim()) }
+        else { break }
+    }
+    mend_underscores(s)
+}
+
+/// Reads "Title (Author)", "Title - Author" or "Author - Book 7 - Title" from a file name
+/// without its extension.
+pub fn read_name(stem: str) -> Name {
+    let s = tidy(stem)
+    if find_at(s, " - Book ", 0) is .Some(a) {
+        let series = own(s[0..a].trim())
+        let end = if find_at(s, " - ", a + 8) is .Some(b) { b } else { s.len() }
+        let n = number_of(s[a + 8..end])
+        if n > 0 && !series.is_empty() {
+            if end + 3 >= s.len() { return Name { title: series.clone(), series, number: n } }
+            return Name { title: own(s[end + 3..s.len()].trim()), author: series.clone(), series, number: n }
+        }
+    }
+    if s.ends_with(")") && last_find(s, "(") is .Some(open) {
+        let title = own(s[0..open].trim())
+        let author = own(s[open + 1..s.len() - 1].trim())
+        if !title.is_empty() && !author.is_empty() && !is_number(author) && !lower(author).contains("edition") { return Name { title, author } }
+    }
+    if last_find(s, " - ") is .Some(dash) {
+        let title = own(s[0..dash].trim())
+        let author = own(s[dash + 3..s.len()].trim())
+        if !title.is_empty() && !author.is_empty() { return Name { title, author } }
+    }
+    Name { title: s }
+}
+
+/// Reads a name using the folders it is in. In "Jasper Quill/Lantern Isles/", the file
+/// "Lantern Isles - Book 5 - The Harbor of Glass" names its series, and the author is above.
+pub fn read_shelved(stem: str, folder: str, above: str) -> Name {
+    let name = read_name(stem)
+    if folder.is_empty() || above.is_empty() { return name }
+    let shelf = lower(folder)
+    if name.number > 0 && (lower(name.series).starts_with(shelf) || lower(name.series).starts_with("the $shelf")) { return Name { author: own(above), ..name } }
+    let s = tidy(stem)
+    if name.number == 0 && find_at(s, " - ", 0) is .Some(dash) && lower(s[0..dash]).contains(shelf) && dash + 3 < s.len() {
+        return Name { title: own(s[dash + 3..s.len()].trim()), author: own(above), series: own(s[0..dash].trim()) }
+    }
+    name
+}
+
+/// Letters and digits only, in lower case, for comparing. Other scripts are kept whole.
+pub fn plain(s: str) -> str {
+    let low = lower(s)
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if c >= 128 || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+/// The short numbers in a name, in order: "Part 2" and "Part 3" are different books. The "(1)"
+/// that marks a second copy is left out, as are long codes.
+pub fn numbers_in(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        let digits = true
+        while i < s.len() {
+            let c = s.byte(i)
+            let digit = c >= 48 && c <= 57
+            if !digit && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) && c < 128 { break }
+            if !digit { digits = false }
+            i += 1
+        }
+        let copy = from > 0 && s.byte(from - 1) == 40 && i < s.len() && s.byte(i) == 41 && i - from < 3
+        if i > from && digits && i - from <= 4 && !copy { out = "$out ${number_of(s[from..i])}" }
+        i += 1
+    }
+    out
+}
+
+/// "Dune (1)" without the mark of a second copy.
+pub fn without_copy_mark(stem: str) -> str {
+    if stem.ends_with(")") && last_find(stem, "(") is .Some(open) && is_number(stem[open + 1..stem.len() - 1]) && stem.len() - open < 5 { own(stem[0..open].trim()) }
+    else { own(stem.trim()) }
+}
+
+/// True for a title found inside a book that is worth showing.
+pub fn is_title(s: str) -> bool {
+    let low = lower(s.trim())
+    if low.len() < 2 || is_code(s) || low == "unknown" || low == "untitled" || low == "title" || low == "cover" { return false }
+    for end in [".doc", ".docx", ".pdf", ".html", ".htm", ".indd", ".epub", ".rtf", ".qxd"] { if low.ends_with(end) { return false } }
+    true
+}
+
+/// At most `most` characters of `s`, ending in "…" when cut. Never splits a character.
+pub fn cut(s: str, most: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 128 && c < 192 { continue }
+        if seen == most { return "${s[0..i].trim()}…" }
+        seen += 1
+    }
+    own(s)
+}
+
+/// A title short enough for a cover: without its subtitle when long.
+pub fn cover_title(title: str) -> str {
+    if title.len() > 36 && find_at(title, ": ", 0) is .Some(at) && at > 2 { return cut(title[0..at], 54) }
+    cut(title, 54)
+}

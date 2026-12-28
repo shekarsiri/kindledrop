@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/kindledrop_blood
+/build/
+vendor/
+
+# Design drafts are not part of the source.
+/design/*
+!/design/icon.m

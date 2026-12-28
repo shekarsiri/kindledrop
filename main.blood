@@ -1,0 +1,158 @@
+/// KindleDrop: browse the books on a Kindle, send new ones, and manage them.
+namespace kindledrop_blood
+
+pub const WINDOW_W: f32 = 1280.0
+pub const WINDOW_H: f32 = 820.0
+/// Covers loaded in one turn of the loop, and kept in all. Blood holds 256 pictures at most.
+const PICS_AT_ONCE: u64 = 6
+const PICS_KEPT: u64 = 200
+
+pub fn open_window(light: bool) -> ui.Window needs { ui.WindowHost } {
+    let theme = if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let sh = ui.Window.open(WINDOW_W, WINDOW_H, "KindleDrop", theme, ui.SurfaceMode.Standard { min_w_pt: 960.0, min_h_pt: 560.0 })
+    if sh.is_open() {
+        let _ = sh.font(COVER_BOLD, "Charter", 3)
+        let _ = sh.font(COVER_PLAIN, "Charter", 0)
+    }
+    move sh
+}
+
+fn pixels_of(kind: PicKind) -> (u32, u32) {
+    match kind { .Card => (236u32, 340u32), .Panel => (336u32, 484u32), .Thumb => (88u32, 128u32) }
+}
+
+fn forget_cover(mut s: State, key: u64) {
+    let phase = std.mem.replace(mut s.phase, Phase.Loading)
+    s.phase = match move phase {
+        .Ready { library } => {
+            let l = library
+            for b in mut l.books { if b.key == key { b.cover = false } }
+            .Ready { library: l }
+        }
+        .Loading => .Loading
+        .Failed { why } => .Failed { why }
+    }
+}
+
+/// Loads covers for the books on screen, a few at a time. True when there are more to load.
+pub fn load_pics(mut s: State, mut sh: ui.Window) -> (u64, bool) needs { ui.WindowHost, Kindle } {
+    let unknown: Vec<u64> = []
+    let want = wanted(s, mut unknown)
+    if s.looking {
+        Kindle.look_first(0)
+        for k in unknown { Kindle.look_first(k) }
+    }
+    let loaded: u64 = 0
+    for w in want {
+        if pic_of(s.pics, w.key, w.kind) is .Some(_) { continue }
+        if loaded == PICS_AT_ONCE { return (loaded, true) }
+        if s.pics.len() >= PICS_KEPT {
+            // Forget one that is no longer near the screen.
+            for i in 0..s.pics.len() {
+                let needed = false
+                for x in want { if x.key == s.pics[i].key && alike(x.kind, s.pics[i].kind) { needed = true } }
+                if !needed { sh.release_image(s.pics[i].id); let _ = try s.pics.remove(i); break }
+            }
+            if s.pics.len() >= PICS_KEPT { return (loaded, false) }
+        }
+        let (pw, ph) = pixels_of(w.kind)
+        let px: Vec<u8> = Vec.filled<u8>((pw * ph * 4).to_u64(), 0)
+        let id = if Kindle.cover_pixels(w.key, pw, ph, mut px) == 1 { sh.upload_image(px.view_of(), pw.to_u64(), ph.to_u64()) } else { ui.ImageId.none() }
+        if id.is_none() {
+            // The saved cover is gone or damaged: go back to the drawn one.
+            forget_cover(mut s, w.key)
+        } else { s.pics.push(Pic { key: w.key, kind: w.kind, id }); loaded += 1 }
+    }
+    (loaded, false)
+}
+
+fn recall(name: str) -> str needs { Mac } {
+    let buf: Vec<u8> = Vec.filled<u8>(1024, 0)
+    let n = Mac.recall(std.bytes.of_str(name).view_of(), mut buf)
+    text_of(buf, n)
+}
+
+fn remember(name: str, value: str) needs { Mac } { Mac.remember(std.bytes.of_str(name).view_of(), std.bytes.of_str(value).view_of()) }
+
+fn dropped_files() -> Vec<str> needs { Mac } {
+    let out: Vec<str> = []
+    let buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+    loop {
+        let n = Mac.next_drop(mut buf)
+        if n == 0 { break }
+        if n <= buf.len() { out.push(text_of(buf, n)) }
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.desktop.Host.Live, Kindle, Mac, Device.Live } {
+        let light = Mac.light() == 1
+        let sh = open_window(light)
+        if !sh.is_open() { return 2 }
+        let _ = Mac.accept_files()
+        let s = State { light, list: recall("layout") == "list" }
+        let dest = recall("folder")
+        if !dest.is_empty() { s.dest = if dest == "/" { "" } else { dest } }
+        let kept_dest = own(s.dest)
+        let kept_list = s.list
+        let w = ui.Scene.new<Msg>(WINDOW_W, WINDOW_H)
+        ui.dispatch_with(mut w, mut s, .Open, draw, { mut s, move m, move c => on_msg(mut s, move m, move c) })
+        let none = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let ev = std.buf.filled<ui.engine.HostEvent>(32u64, none)
+        let turn: u64 = 0
+        let drawn: f32 = 0.0
+        let more = true
+        // Nothing moving: wait longer for the next key, click or timer. Any input ends the wait.
+        let still = false
+        loop {
+            {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+                if !sh.poll_inputs_with(if more { 0u64 } else if still { 50u64 } else { 16u64 }, mut into, mut w, mut s, ui.OutlineText {}, draw, { mut s, move m, move c => s.keys = Mac.keys(); on_msg(mut s, move m, move c) }) { break }
+            }
+            let files = dropped_files()
+            if !files.is_empty() { ui.dispatch_with(mut w, mut s, .Dropped { files }, draw, { mut s, move m, move c => on_msg(mut s, move m, move c) }) }
+            let over = Mac.over() == 1
+            let day = Mac.light() == 1
+            if over != s.over || day != s.light {
+                if day != s.light { let _ = sh.set_theme(if day { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }) }
+                s.over = over
+                s.light = day
+                w.invalidate()
+            }
+            if w.slab.shown.find(shelf_id()) is .Some(row) { s.shelf = w.slab.shown.presented[row].h }
+            let size = w.vp()
+            let resized = size.w != s.view.w || size.h != s.view.h
+            if resized {
+                let before = shelf_w(s)
+                s.view = size
+                if shelf_w(s) != before { hold(mut s, before) }
+            }
+            if s.jump is .Some(to) {
+                let _ = w.eph.scroll_by(shelf_id(), to - w.scroll_of(shelf_id()), 100000000.0, w.now_ns)
+                s.jump = .None
+                w.invalidate()
+            }
+            let at = w.scroll_of(shelf_id())
+            let moved = at - drawn > REDRAW_AFTER || drawn - at > REDRAW_AFTER || resized
+            s.scroll = at
+            if moved { drawn = at; w.invalidate() }
+            if moved || more || turn != s.turn {
+                let (n, rest) = load_pics(mut s, mut sh)
+                more = rest
+                if n > 0 { w.invalidate() }
+                turn = s.turn
+            }
+            if s.dest != kept_dest { kept_dest = own(s.dest); remember("folder", if s.dest.is_empty() { "/" } else { own(s.dest) }) }
+            if s.list != kept_list { kept_list = s.list; remember("layout", if s.list { "list" } else { "covers" }) }
+            let kind = w.step_host_with(s, mut sh, draw)
+            let active = w.wants_frame()
+            still = kind is ui.engine.FrameKind.Idle && !active
+            if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) { let _ = sh.present(mut w, kind, active) }
+        }
+        sh.close()
+        // Let a book that is being copied, or a read, finish before quitting.
+        Device.finish()
+        0
+    }
+}

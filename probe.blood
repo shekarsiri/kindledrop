@@ -1,0 +1,40 @@
+/// Prints what the window would show, for checking without a window. Only reads the Kindle;
+/// `probe saved` prints the list saved on this Mac instead.
+namespace kindledrop_blood.probe
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    provide { kindledrop_blood.Kindle, kindledrop_blood.Device.Live } {
+        let args = std.os.args()
+        let saved = args.len() > 0 && args[0] == "saved"
+        if saved { if !kindledrop_blood.Device.load() { say("nothing saved yet")?; return 1 } } else { let _ = kindledrop_blood.Device.start() }
+        while true {
+            let now = if saved { kindledrop_blood.Reading.Done { library: kindledrop_blood.Device.library() } } else { kindledrop_blood.Device.poll() }
+            match move now {
+                .Busy => {}
+                .Failed { why } => { say("failed: $why")?; return 1 }
+                .Done { library } => {
+                    let l = library
+                    let known = kindledrop_blood.calibre_index(kindledrop_blood.calibre_text())
+                    let matched: u64 = 0
+                    for b in l.books { if known.contains(kindledrop_blood.calibre_key(b.path, b.size)) { matched += 1 } }
+                    say("${l.model}: ${l.books.len()} books, ${kindledrop_blood.size_text(l.bytes)}, ${kindledrop_blood.size_text(l.free)} free, read in ${l.millis} ms, today ${l.today}")?
+                    say("details from Calibre: $matched; this month ${l.new}; series ${l.sets.len()}; outside documents ${l.outside}; duplicates ${l.groups.len()}; extra copies ${l.extra} of ${l.copies.len()} books taking ${kindledrop_blood.size_text(l.extra_bytes)}")?
+                    for x in l.sets { say("  series '${x.name}' by '${x.author}': ${x.books.len()}, ${x.span()}")? }
+                    for c in l.copies { say("keep|${l.books[c.keep].path}|${c.extras.len()}|${l.books[c.extras[0]].path}")? }
+                    for c in l.formats { say("  ${c.name}: ${c.books}, ${kindledrop_blood.size_text(c.bytes)}")? }
+                    for c in l.folders { say("  folder '${c.name}': ${c.books}")? }
+                    for g in l.groups { for i in g.books { say("dup|${g.same}|${l.books[i].title}|${l.books[i].author}|${l.books[i].size}|${l.books[i].path}")? } }
+                    for i in kindledrop_blood.visible(l, .All, "", .Newest) {
+                        let b = l.books[i]
+                        say("${b.day}|${b.title}|${b.author}|${b.series}|${b.number}|${b.format}|${b.path}")?
+                    }
+                    return 0
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        1
+    }
+}

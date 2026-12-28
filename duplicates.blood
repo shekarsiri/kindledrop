@@ -1,0 +1,223 @@
+/// Finds books that may be on the Kindle twice, and books the Kindle doesn't show. Pure: it only compares what is already known.
+namespace kindledrop_blood
+
+/// Books that go together, as positions in the library. `same` when the files look identical:
+/// the same size, and the same name or the same bytes at the start, middle and end.
+pub struct Group { books: Vec<u64>, same: bool }
+
+/// The last word of the first author: "E. L. Rowan" and "Rowan" match.
+fn surname(author: str) -> str {
+    let first = if find_at(author, ",", 0) is .Some(comma) { own(author[0..comma]) } else { own(author) }
+    let words = first.trim().split(" ")
+    let last = plain(words[words.len() - 1])
+    last
+}
+
+/// What two copies of one book share. Any one of these is enough.
+fn marks_of(b: Book) -> Vec<str> {
+    let stem = if last_find(b.name, ".") is .Some(dot) { own(b.name[0..dot]) } else { own(b.name) }
+    let out: Vec<str> = []
+    if b.print > 1 { out.push("print ${b.print} ${b.size}") }
+    out.push("file ${lower(without_copy_mark(stem))} ${b.format} ${b.size}")
+    // Without its subtitle, which often differs. Numbers must agree, so parts of a set never match.
+    let short = if find_at(b.title, ": ", 0) is .Some(at) && at > 2 { own(b.title[0..at]) } else { without_copy_mark(b.title) }
+    let title = plain(short)
+    let by = surname(b.author)
+    if !title.is_empty() && !by.is_empty() { out.push("title $title by $by${numbers_in(b.title)} /${numbers_in(stem)} ${b.number}") }
+    out
+}
+
+fn root(parents: Vec<u64>, i: u64) -> u64 {
+    let at = i
+    while parents[at] != at { at = parents[at] }
+    at
+}
+
+pub fn same_books(books: Vec<Book>, apart: Vec<str>) -> Vec<Group> {
+    let parents: Vec<u64> = [i for i in 0..books.len()]
+    let owners: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..books.len() {
+        for m in marks_of(books[i]) {
+            let other = try { Option.Some(owners.get(m)? + 0) } catch { std.NotFound { .. } => Option<u64>.None }
+            if other is .Some(j) {
+                let a = root(parents, i)
+                let b = root(parents, j)
+                if a < b { parents[b] = a } else { parents[a] = b }
+            } else { owners.insert(own(m), i) }
+        }
+    }
+    let members: Vec<Vec<u64>> = [[] for _i in 0..books.len()]
+    for i in 0..books.len() { let r = root(parents, i); members[r].push(i) }
+    let twin = twin_roots(books)
+    let same: Vec<Group> = []
+    let maybe: Vec<Group> = []
+    for m in move members {
+        if m.len() < 2 { continue }
+        let alike = true
+        for i in m { if twin[i] != twin[m[0]] { alike = false } }
+        if alike && !apart.is_empty() && clusters(books, m, apart).len() > 1 { alike = false }
+        // The copy the Kindle shows comes first.
+        let order: Vec<u64> = []
+        for i in m { if !books[i].outside { order.push(i) } }
+        for i in m { if books[i].outside { order.push(i) } }
+        if alike { same.push(Group { books: order, same: true }) } else { maybe.push(Group { books: order, same: false }) }
+    }
+    for g in move maybe { same.push(move g) }
+    same
+}
+
+/// What makes two files the same book file: the same name and size, or the same size and samples.
+fn twins_of(b: Book) -> Vec<str> {
+    let out = ["name ${lower(b.name)} ${b.size}"]
+    if b.print > 1 { out.push("print ${b.print} ${b.size}") }
+    out
+}
+
+/// Another format counts too: with the same bytes, "Dune.epub" opens on the Kindle and "Dune.epub.txt" doesn't.
+fn differ(a: Book, b: Book) -> bool { a.size != b.size || a.format != b.format || (a.print > 1 && b.print > 1 && a.print != b.print) }
+
+/// For each book, the first book that is the same file.
+fn twin_roots(books: Vec<Book>) -> Vec<u64> {
+    let parents: Vec<u64> = [i for i in 0..books.len()]
+    let owners: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..books.len() {
+        for m in twins_of(books[i]) {
+            let other = try { Option.Some(owners.get(m)? + 0) } catch { std.NotFound { .. } => Option<u64>.None }
+            if other is .Some(j) {
+                let a = root(parents, i)
+                let b = root(parents, j)
+                if differ(books[i], books[b]) { continue }
+                if a < b { parents[b] = a } else { parents[a] = b }
+            } else { owners.insert(own(m), i) }
+        }
+    }
+    [root(parents, i) for i in 0..books.len()]
+}
+
+/// Names a pair of files that were compared and differ, in either order.
+pub fn apart_key(a: str, b: str, size: u64) -> str {
+    let x = lower(a)
+    let y = lower(b)
+    if x < y { "$x|$y|$size" } else { "$y|$x|$size" }
+}
+
+fn known_apart(a: Book, b: Book, apart: Vec<str>) -> bool { !apart.is_empty() && a.size == b.size && apart.contains(apart_key(a.path, b.path, a.size)) }
+
+/// Splits books that look alike so that no two in one part are known to differ.
+fn clusters(books: Vec<Book>, m: Vec<u64>, apart: Vec<str>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for i in m {
+        let home: Option<u64> = .None
+        for c in 0..out.len() {
+            let fits = home is .None
+            if fits { for j in out[c] { if differ(books[i], books[j]) || known_apart(books[i], books[j], apart) { fits = false } } }
+            if fits { home = .Some(c) }
+        }
+        if home is .Some(c) { out[c].push(i) } else { out.push([i]) }
+    }
+    out
+}
+
+/// Files that look identical: the one to keep, and the ones that can go.
+pub struct Copies { keep: u64, extras: Vec<u64> }
+
+/// How far a name is from one that someone chose, 0 being best: "tmpx2.epub", "Dune (1).epub", "Dune.epub.txt", "4_11112222.pdf".
+fn untidy(b: Book) -> u64 {
+    let name = lower(b.name)
+    let stem = if last_find(name, ".") is .Some(dot) { own(name[0..dot]) } else { own(name) }
+    let letters: u64 = 0
+    for i in 0..stem.len() { if stem.byte(i) > 57 && stem.byte(i) != 95 { letters += 1 } }
+    let score: u64 = 0
+    if letters < 3 || name.starts_with("tmp") { score += 4 }
+    if without_copy_mark(stem) != stem.trim() { score += 2 }
+    for end in [".epub", ".pdf", ".azw3", ".mobi", ".kfx"] { if stem.ends_with(end) { score += 2 } }
+    if name.starts_with("@") { score += 1 }
+    score
+}
+
+/// The name a mislabelled book should have: "Dune.epub" for "Dune.epub.txt".
+pub fn right_name(b: Book) -> str { if is_mislabelled(b) { own(b.name[0..b.name.len() - 4]) } else { own(b.name) } }
+
+/// The same book under a right name, when there is one, so that repairing the one at `i` has no use.
+pub fn spare_of(l: Library, i: u64) -> Option<u64> {
+    let b = l.books[i]
+    let name = lower(right_name(b))
+    for j in 0..l.books.len() {
+        let o = l.books[j]
+        if j == i || o.outside || o.size != b.size || is_mislabelled(o) || known_apart(b, o, l.apart) { continue }
+        if (b.print > 1 && o.print == b.print) || lower(o.name) == name { return .Some(j) }
+    }
+    .None
+}
+
+/// "Dune.epub.txt": a book the Kindle would open as plain text.
+pub fn is_mislabelled(b: Book) -> bool {
+    let name = lower(b.name)
+    for end in [".epub.txt", ".pdf.txt", ".azw3.txt", ".mobi.txt", ".kfx.txt"] { if name.ends_with(end) { return true } }
+    false
+}
+
+/// Whether to keep `a` rather than `b`: not a mislabelled one, then what was read or written on, then what the Kindle shows,
+/// then the tidier name.
+pub fn better(a: Book, b: Book) -> bool {
+    if is_mislabelled(a) != is_mislabelled(b) { return is_mislabelled(b) }
+    if a.read != b.read { return a.read > b.read }
+    if a.outside != b.outside { return b.outside }
+    untidy(a) < untidy(b)
+}
+
+/// The identical copies that can go. A copy that was read or written on is never among them, and
+/// books whose move is not finished are left alone.
+pub fn extra_copies(books: Vec<Book>, apart: Vec<str>) -> Vec<Copies> {
+    let roots = twin_roots(books)
+    let members: Vec<Vec<u64>> = [[] for _i in 0..books.len()]
+    for i in 0..books.len() { if books[i].size > 0 { members[roots[i]].push(i) } }
+    let out: Vec<Copies> = []
+    for m in members {
+        if m.len() < 2 { continue }
+        let waiting = false
+        for i in m { if books[i].pending { waiting = true } }
+        if waiting { continue }
+        for c in clusters(books, m, apart) {
+            let keep = c[0]
+            for i in c { if better(books[i], books[keep]) { keep = i } }
+            let extras: Vec<u64> = [i for i in c if i != keep && books[i].read == 0]
+            if !extras.is_empty() { out.push(Copies { keep, extras }) }
+        }
+    }
+    out
+}
+
+/// The books to move so that every book is in documents once: those outside it with no copy inside.
+/// Of several copies outside, the first counts. Moves that were not finished come first.
+pub fn books_to_move(books: Vec<Book>, apart: Vec<str>) -> Vec<u64> {
+    let have: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..books.len() { if !books[i].outside { for m in twins_of(books[i]) { have.insert(own(m), i) } } }
+    let out: Vec<u64> = [i for i in 0..books.len() if books[i].pending && books[i].outside]
+    for i in out { for m in twins_of(books[i]) { have.insert(own(m), i) } }
+    for i in 0..books.len() {
+        if !books[i].outside || books[i].pending { continue }
+        let known = false
+        for m in twins_of(books[i]) {
+            let other = try { Option.Some(have.get(m)? + 0) } catch { std.NotFound { .. } => Option<u64>.None }
+            if other is .Some(j) && !known_apart(books[i], books[j], apart) { known = true }
+        }
+        for m in twins_of(books[i]) { have.insert(own(m), i) }
+        if !known { out.push(i) }
+    }
+    out
+}
+
+/// Whether the book at `i` has a copy that the Kindle shows, so moving it has no use.
+pub fn shown_elsewhere(l: Library, i: u64) -> bool {
+    if l.books[i].pending { return false }
+    let mine = twins_of(l.books[i])
+    for b in l.books { if !b.outside && b.size == l.books[i].size && !known_apart(b, l.books[i], l.apart) { for m in twins_of(b) { if mine.contains(m) { return true } } } }
+    false
+}
+
+/// Where a book from outside documents goes: a folder named like the one it is in.
+pub fn folder_for(b: Book) -> str {
+    let last = file_name(b.folder)
+    if last.is_empty() || last.starts_with(".") || lower(last) == "dictionaries" { "Downloads" } else { last }
+}

@@ -1,0 +1,216 @@
+/// Renders one screen to an image without a Kindle:
+/// `preview library --headless-render out.png --frames 3`; shots.sh lists the screens.
+/// `preview live|live-list|live-light|live-twice|live-book [SEARCH]` shows the saved list.
+namespace kindledrop_blood.preview
+
+fn sample(path: str, size: u64, day: u32) -> kindledrop_blood.Book {
+    kindledrop_blood.Book.new(kindledrop_blood.Found { path: path[0..path.len()].clone(), size, added: day.to_u64() * 100, day }, .None, kindledrop_blood.Inside {})
+}
+
+pub fn sample_library() -> kindledrop_blood.Library {
+    let books: Vec<kindledrop_blood.Book> = [
+        sample("documents/Downloads/Tobias Reed and the Compass of Rain - E.L. Rowan.epub", 568900, 20261228)
+        sample("documents/Downloads/Tobias Reed and the Half-Moon Prince - E.L. Rowan.epub", 495600, 20261228)
+        sample("documents/Downloads/Tobias Reed and the Prisoner of Thornwick - E.L. Rowan.epub", 375900, 20261228)
+        sample("documents/Downloads/Man's Guide to Gardens (Victor A. Field).azw3", 1200000, 20260909)
+        sample("documents/Downloads/Harbor (Julian West).azw3", 373600, 20260909)
+        sample("documents/Downloads/Rain as Ever (Morgan Hill).azw3", 1400000, 20260909)
+        sample("documents/Downloads/The Quiet Lodger (Nina Calloway).azw3", 602800, 20260909)
+        sample("documents/Downloads/Walk With Intention: Rethink Your Mornings, Evenings, and Weekends. Choose Your Pace - Peter Hale.epub", 485542, 20260909)
+        sample("documents/Downloads/Advanced Object-Oriented Internationalization Programming.kfx", 9485542, 20260909)
+        sample("documents/First Series/Jasper Quill - Book 71 - Jasper on Ice.pdf", 16900000, 20260824)
+        sample("documents/First Series/Jasper Quill - Book 68 - Midnight Train Riddle.pdf", 11300000, 20260824)
+        sample("documents/First Series/Jasper Quill - Book 63 - The Marble Experiment.pdf", 31200000, 20260824)
+        sample("documents/Ελληνικές ιστορίες - Συγγραφέας.epub", 300000, 20260824)
+        sample("Family Books/Jasper Quill/Jasper Quill/First Series/Jasper Quill - Book 68 - Midnight Train Riddle.pdf", 11300000, 20260824)
+        sample("Family Books/Jasper Quill/Jasper Quill/Lantern Isles/Lantern Isles - Book 5 - The Harbor of Glass.pdf", 49055596, 20260824)
+        sample("documents/Downloads/Harbor - Julian West.epub", 410000, 20260909)
+    ]
+    kindledrop_blood.Library.counted(kindledrop_blood.Library { model: "Kindle Scribe", total: 32000000000, free: 18600000000, millis: 8000, today: 20261228, books, read_day: 20261228, read_time: 1421 })
+}
+
+/// Books in folders inside Downloads, for marking several and moving them.
+fn shelf_library() -> kindledrop_blood.Library {
+    let names: Vec<str> = ["Small Steps - Iris Cole", "Deep Focus - Theo Lang", "Think Like a Gardener - Jane Doe", "Rebuild - Jonas Frey", "The Crossing - Edith Moor", "Anything You Plant - Dorian Silva", "The Courage to be Late - Ito Kasai", "Start With Soup - Selma Lind", "Mindful - Carol S. Dane", "Still - Susan Crane"]
+    let books: Vec<kindledrop_blood.Book> = []
+    for i in 0..names.len() {
+        let b = sample("documents/Downloads/essays/${names[i]}.epub", 900000 + 510000 * ((i * 7) % 6), 20261228)
+        if names[i].starts_with("Deep") { b.read = 1 }
+        books.push(b)
+    }
+    for x in ["Market Days - Jack Sawyer.epub", "Field Notes.epub.txt", "Market Basics.epub.txt", "The Long View.epub.txt", "Price Charts.epub.txt"] { books.push(sample("documents/Downloads/finance/$x", 1100000 + x.len() * 1000, 20261201)) }
+    books.push(sample("documents/Downloads/finance/more/Price Charts.epub", 1121000, 20261201))
+    for i in 1u64..12 { books.push(sample("documents/Downloads/Novels/Item $i - Someone.pdf", 2000000 + i, 20261101)) }
+    for i in 1u64..15 { if i != 9 { books.push(sample("documents/First Series/Nora Quill - Book $i - Story $i.pdf", 12000000 + i, 20260824)) } }
+    for i in [1u64, 2, 10, 19] { books.push(sample("documents/Lantern Isles/Lantern Isles - Book $i - Tale $i.pdf", 22000000 + i, 20260824)) }
+    books.push(sample("documents/Loose - Nobody.epub", 300000, 20260824))
+    kindledrop_blood.Library.counted(kindledrop_blood.Library { model: "Kindle Scribe", total: 32000000000, free: 21400000000, millis: 8000, today: 20261228, books, read_day: 20261228, read_time: 1421 })
+}
+
+/// Books anyone may name in a picture: the screens in the README.
+fn classics() -> kindledrop_blood.Library {
+    let names: Vec<str> = ["Persuasion - Jane Austen.epub", "Moby Dick - Herman Melville.epub", "Frankenstein - Mary Shelley.azw3", "Middlemarch - George Eliot.epub", "Dracula - Bram Stoker.epub", "The Time Machine - H.G. Wells.pdf", "Kidnapped - R.L. Stevenson.epub", "Walden - Henry David Thoreau.epub", "Jane Eyre - Charlotte Brontë.azw3", "The Odyssey - Homer.epub", "Great Expectations - Charles Dickens.pdf", "Emma - Jane Austen.epub", "Treasure Island - Robert Louis Stevenson.epub", "Candide - Voltaire.epub", "Meditations - Marcus Aurelius.kfx"]
+    let books: Vec<kindledrop_blood.Book> = []
+    for i in 0..names.len() {
+        let b = sample("documents/${if i % 5 == 3 { "Downloads/To read" } else if i % 5 == 4 { "Downloads/Gothic" } else { "Downloads" }}/${names[i]}", 400000 + 370000 * ((i * 7) % 11), if i < 7 { 20261228 } else { 20261109 })
+        if names[i].starts_with("Moby") { b.read = 1 }
+        books.push(b)
+    }
+    let oz: Vec<str> = ["The Wonderful Wizard of Oz", "The Marvelous Land of Oz", "Ozma of Oz", "Dorothy and the Wizard in Oz", "The Road to Oz", "The Emerald City of Oz", "The Patchwork Girl of Oz"]
+    for i in 0..oz.len() { if i != 3 { books.push(sample("documents/Oz/Oz - Book ${i + 1} - ${oz[i]}.epub", 2100000 + i * 90000, 20261002)) } }
+    let sea: Vec<str> = ["The Mysterious Island", "Twenty Thousand Leagues", "Around the World in Eighty Days"]
+    for i in 0..sea.len() { books.push(sample("documents/Jules Verne/Extraordinary Voyages - Book ${i + 1} - ${sea[i]}.epub", 1500000 + i * 90000, 20261002)) }
+    kindledrop_blood.Library.counted(kindledrop_blood.Library { model: "Kindle Scribe", total: 32000000000, free: 21400000000, millis: 8000, today: 20261228, books, read_day: 20261228, read_time: 1421 })
+}
+
+fn gone(path: str, day: u32, time: u32, size: u64, known: bool) -> kindledrop_blood.Deleted {
+    kindledrop_blood.Deleted { file: "/x/${kindledrop_blood.file_name(path)}", path: if known { path[0..path.len()].clone() } else { "" }, book: sample(path, size, day), when: time.to_u64(), day, time }
+}
+
+fn job(title: str, size: u64, move state: kindledrop_blood.JobState) -> kindledrop_blood.Job {
+    kindledrop_blood.Job { path: "", name: "", title: title[0..title.len()].clone(), size, state }
+}
+
+fn clean_job(title: str, move state: kindledrop_blood.JobState, note: str) -> kindledrop_blood.Job {
+    kindledrop_blood.Job { path: "", name: "", title: title[0..title.len()].clone(), size: 100, state, kind: .Clean, each: 50, note: note[0..note.len()].clone() }
+}
+
+pub fn sample_state(which: str) -> kindledrop_blood.State {
+    let s = kindledrop_blood.State { phase: .Ready { library: sample_library() }, plugged: true, fresh: true }
+    if which == "locked" { s.phase = .Failed { why: "It’s plugged in but not answering. Wake it, enter your passcode, and close any other app that uses it." } }
+    if which == "loading" { s.phase = .Loading; s.reading = true }
+    if which == "library" || which == "confirm" || which == "working" || which == "light" { s.selected = "documents/Downloads/Walk With Intention: Rethink Your Mornings, Evenings, and Weekends. Choose Your Pace - Peter Hale.epub" }
+    if which == "series" { s.filter = .Series; s.open = ["Jasper Quill"] }
+    if which == "sort" { s.sort_open = true }
+    if which == "list" { s.list = true; s.query = "jasper" }
+    if which == "confirm" { s.ask = .Delete { paths: [s.selected.clone()] } }
+    if which == "light" { s.light = true }
+    if which == "working" { s.work = .Some(kindledrop_blood.Work { delete: true, path: "", title: "Walk With Intention", size: 100, got: 62, started: true }) }
+    if which == "twice" { s.filter = .Twice; s.traced = true; s.selected = "documents/Downloads/Harbor - Julian West.epub" }
+    if which == "outside" { s.filter = .Outside }
+    if which == "ask-move" { s.filter = .Outside; s.ask = .Readable }
+    if which == "one-move" { s.filter = .Outside; s.selected = "Family Books/Jasper Quill/Jasper Quill/Lantern Isles/Lantern Isles - Book 5 - The Harbor of Glass.pdf" }
+    if which == "ask-clean" { s.filter = .Twice; s.traced = true; s.ask = .Clean }
+    if which == "read" || which == "read-choose" {
+        s.filter = .Twice
+        s.traced = true
+        let books: Vec<kindledrop_blood.Book> = []
+        if s.phase is .Ready { library } { for b in library.books { books.push(b.clone()) } }
+        let n: u32 = 0
+        for b in mut books { if b.name.contains("Midnight Train") && n == 0 { b.read = if which == "read" { 1 } else { 2 }; n = 1 } else if b.name.contains("Harbor (") { b.read = 1 } }
+        if which == "read" { for b in mut books { if b.name.contains("Walk With") { b.read = 1 } } }
+        s.phase = .Ready { library: kindledrop_blood.Library.counted(kindledrop_blood.Library { model: "Kindle Scribe", total: 31900000000, free: 18500000000, millis: 1, today: 20261228, books }) }
+        if which == "read-choose" { s.choosing = "documents/Downloads/Harbor - Julian West.epub"; s.keep = "documents/Downloads/Harbor - Julian West.epub" }
+    }
+    if which == "choose" {
+        s.filter = .Twice
+        s.traced = true
+        s.choosing = "documents/Downloads/Harbor - Julian West.epub"
+        s.keep = "documents/Downloads/Harbor (Julian West).azw3"
+    }
+    if which == "cleaning" {
+        s.filter = .Twice
+        s.sending = true
+        s.freed = 734003200
+        s.jobs = [clean_job("Dune", .Skipped { why: "Not identical, so both copies stay" }, "x"), clean_job("Attic Treasure Map", .Done, "1 extra copy deleted"), clean_job("Theatre Burglary", .Done, "2 extra copies deleted"), clean_job("Field Trip to the Falls", .Copying { sent: 62 }, ""), clean_job("The Harbor of Glass", .Waiting, "")]
+    }
+    if which == "marked" || which == "marked-list" || which == "ask-folder" || which == "new-folder" || which == "ask-delete" || which == "marked-light" || which == "marked-none" {
+        s.phase = .Ready { library: shelf_library() }
+        s.filter = .Folder { name: "Downloads/essays" }
+        s.traced = true
+        s.marking = true
+        s.list = which == "marked-list"
+        s.light = which == "marked-light"
+        if which != "marked-none" { s.marked = ["Small Steps - Iris Cole", "Deep Focus - Theo Lang", "Rebuild - Jonas Frey", "Anything You Plant - Dorian Silva", "The Courage to be Late - Ito Kasai", "Mindful - Carol S. Dane"] }
+        s.marked = ["documents/Downloads/essays/$x.epub" for x in s.marked]
+        if which == "ask-folder" { s.ask = .Folder { paths: s.marked.clone() }; s.to = .Some("Downloads/Novels") }
+        if which == "new-folder" { s.ask = .Folder { paths: s.marked.clone() }; s.naming = true; s.new_name = "To read: soon" }
+        if which == "ask-delete" { s.ask = .Delete { paths: s.marked.clone() } }
+    }
+    if which == "gone" || which == "gone-light" {
+        s.phase = .Ready { library: shelf_library() }
+        s.light = which == "gone-light"
+        s.filter = .Deleted
+        s.gone = [
+            gone("documents/Downloads/essays/Small Steps - Iris Cole.epub", 20261228, 1641, 4500000, true), gone("documents/Downloads/essays/Deep Focus - Theo Lang.epub", 20261228, 1641, 2100000, true)
+            gone("documents/Downloads/Think Like a Gardener - Jane Doe.pdf", 20261227, 1905, 9300000, true), gone("documents/Harbor - Julian West.azw3", 20261227, 1852, 364800, true), gone("documents/Downloads/Still - Susan Crane.epub", 20261130, 950, 2900000, false)
+        ]
+    }
+    if which == "readme-library" || which == "readme-light" || which == "readme-series" || which == "readme-move" {
+        s.phase = .Ready { library: classics() }
+        s.traced = true
+        if which == "readme-library" || which == "readme-light" { s.selected = "documents/Downloads/Frankenstein - Mary Shelley.azw3"; s.light = which == "readme-light" }
+        if which == "readme-series" { s.filter = .Series; s.list = true; s.open = ["Oz"] }
+        if which == "readme-move" {
+            s.marking = true
+            s.marked = ["documents/Downloads/${x}" for x in ["Persuasion - Jane Austen.epub", "Moby Dick - Herman Melville.epub", "The Time Machine - H.G. Wells.pdf", "Emma - Jane Austen.epub"]]
+            s.ask = .Folder { paths: s.marked.clone() }
+            s.to = .Some("Downloads/To read")
+        }
+    }
+    if which == "wrong" || which == "repairing" { s.phase = .Ready { library: shelf_library() }; s.filter = .Wrong; s.traced = true }
+    if which == "repairing" {
+        s.sending = true
+        s.jobs = [job("Field Notes", 100, .Done), job("Market Basics", 100, .Checking), job("The Long View", 100, .Waiting)]
+        for j in mut s.jobs { j.kind = .Repair; j.rename = "${j.title}.epub"; j.step = 1 }
+    }
+    if which == "gaps" { s.phase = .Ready { library: shelf_library() }; s.filter = .Series; s.list = true; s.open = ["Nora Quill"] }
+    if which == "series-list" { s.filter = .Series; s.list = true; s.open = ["Jasper Quill"] }
+    if which == "drop" { s.over = true }
+    if which == "unplugged" { s.plugged = false; s.fresh = false; s.notice = .Some(kindledrop_blood.Notice { text: "Deleted “Harbor”. A copy is on this Mac.", file: "x", path: "y" }) }
+    if which == "nokindle" { s.plugged = false; s.phase = .Failed { why: "No Kindle found. Plug it in, then unlock its screen." } }
+    if which == "empty" { s.query = "zzz" }
+    if which == "sending" || which == "dest" {
+        s.sending = true
+        s.dest_open = which == "dest"
+        s.jobs = [
+            job("Small Steps", 3300000, .Done), job("Deep Focus", 1500000, .Done)
+            job("The Grammar of Money", 19000000, .Copying { sent: 11800000 })
+            job("Project Hail Mary", 8600000, .Waiting)
+            job("Harbor", 373600, .Skipped { why: "Already on your Kindle" })
+        ]
+    }
+    if which == "sent" {
+        s.jobs = [
+            job("Small Steps", 3300000, .Done)
+            job("A Rather Long Book Title That Has To Be Cut Because It Goes On And On", 1500000, .Failed { why: "Copying stopped part way. Trying again first removes the incomplete copy.", again: true })
+            job("Harbor", 373600, .Skipped { why: "Already on your Kindle" })
+        ]
+    }
+    let _ = kindledrop_blood.show(mut s)
+    s
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env } {
+    provide { ui.WindowHost, ui.desktop.Host.Live, kindledrop_blood.Kindle, kindledrop_blood.Device.Live } {
+        let args = std.os.args()
+        let which = if args.len() > 0 { args[0].clone() } else { "library" }
+        let state = sample_state(which)
+        if which.starts_with("live") {
+            // The list and covers saved on this Mac, without touching the Kindle.
+            if kindledrop_blood.Device.load() {
+                state = kindledrop_blood.State { plugged: true, fresh: true, list: which == "live-list", light: which == "live-light" }
+                state.gone = kindledrop_blood.Device.deleted()
+                if which == "live-gone" { state.filter = .Deleted }
+                if which == "live-wrong" { state.filter = .Wrong; state.traced = true }
+                if which == "live-outside" { state.filter = .Outside }
+                if which == "live-ask" { state.filter = .Outside; state.ask = .Readable }
+                if which == "live-twice" || which == "live-clean" || which == "live-choose" { state.filter = .Twice; state.traced = true; if which == "live-clean" { state.ask = .Clean } }
+                if which == "live-series" || which == "live-series-list" { state.filter = .Series; state.open = ["Lantern Isles"]; state.list = which == "live-series-list" }
+                let _ = kindledrop_blood.put(mut state, kindledrop_blood.Device.library())
+                if args.len() > 1 && !args[1].starts_with("--") { state.query = args[1].clone(); let _ = kindledrop_blood.show(mut state) }
+                if which == "live-choose" && state.phase is .Ready { library: l } {
+                    for g in l.groups { if !g.same && state.choosing.is_empty() { state.choosing = l.books[g.books[0]].path.clone(); state.keep = state.choosing.clone() } }
+                }
+                if which == "live-book" && !state.shown.is_empty() && state.phase is .Ready { library } { state.selected = library.books[state.shown[0]].path.clone() }
+            }
+        }
+        let sh = kindledrop_blood.open_window(state.light)
+        if !sh.is_open() { return 2 }
+        defer sh.close()
+        for _i in 0..40 { let (_n, more) = kindledrop_blood.load_pics(mut state, mut sh); if !more { break } }
+        let scene = ui.Scene.new<kindledrop_blood.Msg>(kindledrop_blood.WINDOW_W, kindledrop_blood.WINDOW_H)
+        sh.run_with(mut scene, mut state, 16, kindledrop_blood.draw, { mut s, move m, move c => kindledrop_blood.on_msg(mut s, move m, move c) })
+        0
+    }
+}

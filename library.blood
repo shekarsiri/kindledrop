@@ -1,0 +1,329 @@
+/// The books on the Kindle: details, search, filters and order. Pure: no device or window.
+namespace kindledrop_blood
+
+/// A file on the Kindle. `path` starts at its top: "documents/Downloads/Dune.epub". `goes` is the
+/// folder that an unfinished move was taking it to.
+pub struct Found { path: str, size: u64, added: u64 = 0, day: u32 = 0, key: u64 = 0, goes: str = "", read: u32 = 0 }
+
+/// What the book itself says, once it has been looked at. `print` is alike for identical files.
+pub struct Inside { title: str = "", author: str = "", series: str = "", number: u32 = 0, cover: bool = false, print: u64 = 0 }
+
+pub struct Book {
+    title: str, author: str, series: str, number: u32
+    /// `folder` is where it is in documents, as "Downloads/essays", or for a book outside documents its whole folder.
+    format: str, folder: str, name: str, path: str, outside: bool
+    size: u64, added: u64, day: u32, ink: u64, hay: str
+    key: u64, cover: bool, print: u64
+    /// Moving it was started and not finished, and `goes` is the folder it was going to.
+    pending: bool, goes: str
+    /// 1 when it was opened on the Kindle, 2 when it was written on.
+    read: u32
+}
+
+/// One entry of the Kindle's metadata.calibre; its other fields are skipped.
+@derive(std.Json) pub struct Calibre {
+    lpath: str
+    size: u64
+    title: str
+    authors: Vec<str>
+    series: Option<str>
+    series_index: Option<f64>
+}
+
+pub struct Count { name: str, books: u64, bytes: u64 }
+
+/// A folder in documents. `name` is the way to it, as "Downloads/essays"; the empty name is for
+/// books in no folder. `books` counts those in folders inside it too, `here` only its own.
+pub struct Shelf { name: str, depth: u64, books: u64, here: u64, kids: bool = false }
+
+pub struct Library {
+    model: str, total: u64, free: u64, millis: u32, today: u32
+    books: Vec<Book>
+    formats: Vec<Count> = [], folders: Vec<Shelf> = [], bytes: u64 = 0, new: u64 = 0, outside: u64 = 0
+    groups: Vec<Group> = [], sets: Vec<Series> = []
+    /// Identical copies: what to keep and what can go, how many can go and their size, and the bytes to compare for it.
+    copies: Vec<Copies> = [], extra: u64 = 0, extra_bytes: u64 = 0, clean_bytes: u64 = 0
+    /// Books outside documents to move into it, and their size in all.
+    to_move: Vec<u64> = [], move_bytes: u64 = 0
+    /// Books whose name has the wrong ending.
+    wrong: Vec<u64> = []
+    /// Pairs of files that were compared and differ, as apart_key() names them.
+    apart: Vec<str> = []
+    /// When the Kindle was read: the day as 20261228 and the time as 1421.
+    read_day: u32 = 0, read_time: u32 = 0
+}
+
+@derive(Eq) pub enum Filter { All, Month, Series, Twice, Wrong, Deleted, Outside, Format { name: str }, Folder { name: str } }
+@derive(Eq, Copy) pub enum Sort { Newest, Title, Author, Largest }
+
+const INKS: u64 = 8
+
+/// A cover colour picked from the title, so a book always keeps the same one.
+fn ink_of(s: str) -> u64 {
+    let h: u64 = 7
+    for i in 0..s.len() { h = (h * 31 + s.byte(i).to_u64()) % 1000003 }
+    (h / 64 + h / 7) % INKS
+}
+
+pub fn file_name(path: str) -> str {
+    let start = if last_find(path, "/") is .Some(slash) { slash + 1 } else { 0u64 }
+    own(path[start..path.len()])
+}
+
+const DOCUMENTS: str = "documents/"
+
+/// "Doe, Jane" as "Jane Doe". Longer names on both sides of a comma are two people.
+fn natural(author: str) -> str {
+    let parts = author.split(", ")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || find_at(author, " ", 0) != Option<u64>.Some(parts[0].len() + 1) || last_find(author, " ") != Option<u64>.Some(parts[0].len() + 1) { return own(author) }
+    for x in ["inc", "ltd", "llc", "jr", "md", "phd"] { if lower(parts[1]).starts_with(x) && parts[1].len() <= x.len() + 1 { return own(author) } }
+    "${parts[1]} ${parts[0]}"
+}
+
+pub fn Book.new(f: Found, known: Option<Calibre>, inside: Inside) -> Book {
+    let name = file_name(f.path)
+    let parent = if f.path.len() > name.len() { own(f.path[0..f.path.len() - name.len() - 1]) } else { "" }
+    let outside = !lower(f.path).starts_with(DOCUMENTS)
+    let folder = own(parent)
+    if !outside { folder = if parent.len() > DOCUMENTS.len() { own(parent[DOCUMENTS.len()..parent.len()]) } else { "" } }
+    let dot = if last_find(name, ".") is .Some(d) { d } else { name.len() }
+    let format = if dot < name.len() { upper(name[dot + 1..name.len()]) } else { "" }
+    let above = if last_find(parent, "/") is .Some(slash) { file_name(parent[0..slash]) } else { "" }
+    if above == "documents" { above = "" }
+    let Name { title, author, series, number } = read_shelved(name[0..dot], file_name(parent), above)
+    author = natural(author)
+    let settled = false
+    if known is .Some(c) && !c.title.trim().is_empty() {
+        if c.authors.is_empty() || c.authors[0] == "Unknown" || c.authors[0] == "null" {
+            // Calibre took this title from a file name, so it needs the same reading.
+            let guess = read_name(c.title)
+            title = own(guess.title)
+            if !guess.author.is_empty() { author = natural(guess.author) }
+        } else {
+            settled = true
+            title = tidy(c.title)
+            author = ""
+            for i in 0..c.authors.len() { author = if i == 0 { natural(c.authors[0]) } else { "$author, ${natural(c.authors[i])}" } }
+        }
+        if c.series is .Some(s) && !s.is_empty() {
+            series = own(s)
+            number = if c.series_index is .Some(n) && n > 0.0 && n < 100000.0 { n.to_u32() } else { 0 }
+        }
+    }
+    if !settled && is_title(inside.title) {
+        title = tidy(inside.title)
+        if !inside.author.is_empty() {
+            author = own(inside.author)
+            if title.ends_with(" - $author") { title = own(title[0..title.len() - author.len() - 3]) }
+        }
+        if !inside.series.is_empty() { series = own(inside.series); number = inside.number }
+    }
+    if !series.is_empty() {
+        if author == series && find_at(series, " - ", 0) is .Some(at) { author = own(series[0..at]) }
+        let same = author == series
+        series = series_name(series)
+        if same { author = own(series) }
+    }
+    let hay = lower("$title $author $series $format")
+    let ink = ink_of(title)
+    Book { title, author, series, number, format, folder, name, path: own(f.path), outside, size: f.size, added: f.added, day: f.day, ink, hay, key: f.key, cover: inside.cover, print: inside.print, pending: !f.goes.is_empty(), goes: own(f.goes), read: f.read }
+}
+
+/// Calibre's details keyed by path and size, so details of a replaced file are never used.
+pub fn calibre_index(text: str) -> Map<str, Calibre> {
+    let out: Map<str, Calibre> = Map.new<str, Calibre>()
+    let all: Vec<Calibre> = std.json.decode<Vec<Calibre>>(text) ?? []
+    for c in move all { out.insert(calibre_key(c.lpath, c.size), move c) }
+    out
+}
+
+pub fn calibre_key(path: str, size: u64) -> str { "${lower(path)}|$size" }
+
+fn add_count(mut counts: Vec<Count>, name: str, size: u64) {
+    for c in mut counts { if c.name == name { c.books += 1; c.bytes += size; return } }
+    counts.push(Count { name: own(name), books: 1, bytes: size })
+}
+
+/// Every folder that has books, each followed by the folders in it, the fullest first.
+fn shelves_of(books: Vec<Book>) -> Vec<Shelf> {
+    let at: Map<str, u64> = Map.new<str, u64>()
+    let all: Vec<Shelf> = []
+    let loose: u64 = 0
+    for b in books {
+        if b.outside { continue }
+        if b.folder.is_empty() { loose += 1; continue }
+        let upto = ""
+        let depth: u64 = 0
+        for part in b.folder.split("/") {
+            upto = if depth == 0 { own(part) } else { "$upto/$part" }
+            let known = try { Option.Some(at.get(upto)? + 0) } catch { std.NotFound { .. } => Option<u64>.None }
+            let i = if known is .Some(k) { k } else { all.len() }
+            if i == all.len() { at.insert(own(upto), i); all.push(Shelf { name: own(upto), depth, books: 0, here: 0 }) }
+            all[i].books += 1
+            if upto == b.folder { all[i].here += 1 } else { all[i].kids = true }
+            depth += 1
+        }
+    }
+    all.sort_by { (a: Shelf, b: Shelf) -> Ordering => if a.books == b.books { a.name.cmp(b.name) } else { b.books.cmp(a.books) } }
+    let out: Vec<Shelf> = []
+    add_shelves(all, "", 0, mut out)
+    if loose > 0 { out.push(Shelf { name: "", depth: 0, books: loose, here: loose }) }
+    out
+}
+
+fn add_shelves(all: Vec<Shelf>, above: str, depth: u64, mut out: Vec<Shelf>) {
+    for x in all {
+        if x.depth != depth || (depth > 0 && !x.name.starts_with("$above/")) { continue }
+        out.push(x.clone())
+        if x.kids { add_shelves(all, x.name, depth + 1, mut out) }
+    }
+}
+
+/// "essays" for the shelf "Downloads/essays".
+pub fn shelf_name(folder: str) -> str { if folder.is_empty() { "No folder" } else { file_name(folder) } }
+
+/// "Downloads / essays" for a folder in a folder.
+pub fn way_text(folder: str) -> str {
+    let out = ""
+    for part in folder.split("/") { out = if out.is_empty() { own(part) } else { "$out / $part" } }
+    out
+}
+
+/// The part after "documents/", which is what the window calls a folder.
+pub fn shelf_of(path: str) -> str { if path.len() > DOCUMENTS.len() { own(path[DOCUMENTS.len()..path.len()]) } else { "" } }
+
+/// The folder in documents as the Kindle names it: "documents/Kids", or "documents" for no folder.
+pub fn on_kindle_at(folder: str) -> str { if folder.is_empty() { "documents" } else { "documents/$folder" } }
+
+/// Whether a new folder can have this name on a Kindle.
+pub fn is_folder_name(name: str) -> bool {
+    let n = name.trim()
+    if n.is_empty() || n.len() > 120 || n.starts_with(".") || n.ends_with(".") || lower(n).ends_with(".sdr") { return false }
+    for x in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"] { if n.contains(x) { return false } }
+    true
+}
+
+/// Fills in the totals the sidebar shows.
+pub fn Library.counted(move l: Library) -> Library {
+    mend_series(mut l.books)
+    for b in l.books {
+        add_count(mut l.formats, b.format, b.size)
+        if b.outside { l.outside += 1 }
+        l.bytes += b.size
+        if b.day / 100 == l.today / 100 { l.new += 1 }
+    }
+    for i in 0..l.books.len() { if is_mislabelled(l.books[i]) { l.wrong.push(i) } }
+    l.folders = shelves_of(l.books)
+    l.groups = same_books(l.books, l.apart)
+    l.sets = series_of(l.books)
+    l.copies = extra_copies(l.books, l.apart)
+    for c in l.copies {
+        let size = l.books[c.keep].size
+        let n = c.extras.len()
+        l.extra += n
+        l.extra_bytes += size * n
+        // The copy that stays is read once. When it moves first, that reads it twice more.
+        l.clean_bytes += size * (n + (if l.books[c.keep].outside { 3 } else { 1 }))
+    }
+    l.to_move = books_to_move(l.books, l.apart)
+    for i in l.to_move { l.move_bytes += l.books[i].size }
+    l.formats.sort_by { (a: Count, b: Count) -> Ordering => b.books.cmp(a.books) }
+    move l
+}
+
+fn has_words(b: Book, words: Vec<str>) -> bool {
+    for w in words { if !b.hay.contains(w) { return false } }
+    true
+}
+
+fn passes(b: Book, filter: Filter, today: u32) -> bool {
+    match filter {
+        .All => true
+        .Month => b.day / 100 == today / 100
+        .Series => !b.series.is_empty()
+        .Twice => true
+        .Wrong => is_mislabelled(b)
+        .Deleted => false
+        .Outside => b.outside
+        .Format { name } => b.format == name
+        .Folder { name } => !b.outside && (b.folder == name || (!name.is_empty() && b.folder.starts_with("$name/")))
+    }
+}
+
+struct Ranked { at: u64, number: u64, text: str }
+
+/// Positions of the books to show, in order. Every word of `query` must match.
+pub fn visible(l: Library, filter: Filter, query: str, sort: Sort) -> Vec<u64> {
+    let words = lower(query).split(" ")
+    let found: Vec<Ranked> = []
+    let by_series = filter is .Series
+    for i in 0..l.books.len() {
+        let b = l.books[i]
+        if !passes(b, filter, l.today) || !has_words(b, words) { continue }
+        let title = lower(b.title)
+        // A series always reads in its own order; the window hides the sort choice there.
+        found.push(if by_series { Ranked { at: i, number: 0, text: "${lower(b.series)}|${100000 + b.number}" } } else {
+            match sort {
+                .Newest => Ranked { at: i, number: std.u64.MAX - b.added, text: title }
+                .Largest => Ranked { at: i, number: std.u64.MAX - b.size, text: title }
+                .Title => Ranked { at: i, number: 0, text: title }
+                .Author => Ranked { at: i, number: if b.author.is_empty() { 1 } else { 0 }, text: "${lower(b.author)}|$title" }
+            }
+        })
+    }
+    found.sort_by { (a: Ranked, b: Ranked) -> Ordering => if a.number == b.number { a.text.cmp(b.text) } else { a.number.cmp(b.number) } }
+    [r.at for r in found]
+}
+
+/// The heading a book belongs under: its month when newest first, its series in Series.
+pub fn heading(b: Book, filter: Filter, sort: Sort) -> str {
+    if filter is .Series { own(b.series) }
+    else if sort is .Newest { month_text(b.day) }
+    else { "" }
+}
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// "December 2026" for the day 20261228.
+pub fn month_text(day: u32) -> str {
+    let m = (day / 100 % 100).to_u64()
+    if m < 1 || m > 12 { "Date unknown" } else { "${MONTHS[m - 1]} ${day / 10000}" }
+}
+
+/// "28 Dec 2026" for the day 20261228.
+pub fn day_text(day: u32) -> str {
+    let m = (day / 100 % 100).to_u64()
+    if m < 1 || m > 12 { "Unknown" } else { "${day % 100} ${MONTHS[m - 1][0..3]} ${day / 10000}" }
+}
+
+/// "1.5 MB", rounded down to one decimal place.
+pub fn size_text(n: u64) -> str {
+    let units = ["B", "KB", "MB", "GB", "TB"]
+    let u: u64 = 0
+    let tenths = n * 10
+    while tenths >= 10240 && u < 4 { tenths = tenths / 1024; u += 1 }
+    if u == 0 { "$n B" } else { "${tenths / 10}.${tenths % 10} ${units[u]}" }
+}
+
+/// "1,234" for 1234.
+pub fn count_text(n: u64) -> str { if n < 1000 { "$n" } else { "${count_text(n / 1000)},${"${1000 + n % 1000}"[1..4]}" } }
+
+pub fn books_text(n: u64) -> str { if n == 1 { "1 book" } else { "${count_text(n)} books" } }
+
+/// True when a file with this name and size is where the Kindle shows books.
+pub fn Library.has_file(l: Library, name: str, size: u64) -> bool {
+    let want = lower(name)
+    for b in l.books { if !b.outside && b.size == size && lower(b.name) == want { return true } }
+    false
+}
+
+/// "14:21" for 1421.
+pub fn time_text(t: u32) -> str {
+    let m = t % 100
+    if m < 10 { "${t / 100}:0$m" } else { "${t / 100}:$m" }
+}
+
+/// "today, 14:21", or "3 Dec 2026, 14:21".
+pub fn Library.read_text(l: Library, today: u32) -> str {
+    if l.read_day == today { "today, ${time_text(l.read_time)}" } else { "${day_text(l.read_day)}, ${time_text(l.read_time)}" }
+}

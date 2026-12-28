@@ -1,0 +1,431 @@
+/// The Kindle, through the `kindle_*.c` files, and the Mac's window, through `mac_window.m`.
+namespace kindledrop_blood
+
+pub extern service Kindle {
+    fn plugged() -> u32 = "ku_plugged"
+    fn load() -> u32 = "kl_load"
+    fn start() -> u32 = "kd_start"
+    fn state() -> u32 = "kd_state"
+    fn adopt() -> u32 = "kd_adopt"
+    fn count() -> u32 = "kd_count"
+    fn millis() -> u32 = "kd_millis"
+    fn today() -> u32 = "kd_today"
+    fn read_day() -> u32 = "kd_read_day"
+    fn read_time() -> u32 = "kd_read_time"
+    fn total() -> u64 = "kd_total"
+    fn free() -> u64 = "kd_free"
+    fn size(i: u32) -> u64 = "kd_size"
+    fn key(i: u32) -> u64 = "kd_key"
+    fn added(i: u32) -> u64 = "kd_added"
+    fn day(i: u32) -> u32 = "kd_day"
+    fn text(which: u32, i: u32, mut out: [u8]) -> u64 = "kd_text"
+    fn calibre(mut out: [u8]) -> u64 = "kd_calibre"
+    fn send_start(path: [u8], folder: [u8], name: [u8], make: u32) -> u32 = "ks_start"
+    fn send_state() -> u32 = "ks_state"
+    fn send_sent() -> u64 = "ks_sent"
+    fn send_error(mut out: [u8]) -> u64 = "ks_error"
+    fn send_can_retry() -> u32 = "ks_can_retry"
+    fn send_adopt() -> u32 = "ks_adopt"
+    fn finish() -> u32 = "ks_finish"
+    fn file_size(path: [u8]) -> u64 = "ks_file_size"
+    fn save(path: [u8], size: u64, to: [u8]) -> u32 = "kr_save"
+    fn delete(path: [u8], size: u64, title: [u8], author: [u8]) -> u32 = "kr_delete"
+    fn work_state() -> u32 = "kr_state"
+    fn work_got() -> u64 = "kr_got"
+    fn work_adopt() -> u32 = "kr_adopt"
+    fn work_text(which: u32, mut out: [u8]) -> u64 = "kr_text"
+    fn move_start(path: [u8], size: u64, folder: [u8], title: [u8], author: [u8], series: [u8], number: u32, first: u32) -> u32 = "km_start"
+    fn move_state() -> u32 = "km_state"
+    fn move_got() -> u64 = "km_got"
+    fn move_adopt() -> u32 = "km_adopt"
+    fn move_can_retry() -> u32 = "km_can_retry"
+    fn move_error(mut out: [u8]) -> u64 = "km_error"
+    fn move_notes(mut out: [u8]) -> u64 = "km_notes"
+    fn clean_start(keep: [u8], size: u64, extras: [u8], first: u32) -> u32 = "ke_start"
+    fn clean_state() -> u32 = "ke_state"
+    fn clean_got() -> u64 = "ke_got"
+    fn clean_adopt() -> u32 = "ke_adopt"
+    fn clean_stay(which: u32) -> u32 = "ke_stay"
+    fn clean_can_retry() -> u32 = "ke_can_retry"
+    fn clean_error(mut out: [u8]) -> u64 = "ke_error"
+    fn clean_pairs(mut out: [u8]) -> u64 = "ke_pairs"
+    fn deleted_list(mut out: [u8]) -> u64 = "mb_list"
+    fn deleted_folder(mut out: [u8]) -> u64 = "mb_folder"
+    fn clock(when: u64, which: u32) -> u32 = "mb_clock"
+    fn fresh_name(folder: [u8], name: [u8], mut out: [u8]) -> u64 = "mb_fresh"
+    fn repair_place(name: [u8], mut out: [u8]) -> u64 = "mb_repair_place"
+    fn repair_done(name: [u8]) -> u32 = "mb_repair_done"
+    fn repair_ready(path: [u8]) -> u32 = "bp_ready"
+    fn bin(name: [u8]) -> u32 = "kw_bin"
+    fn trace_start(paths: [u8]) -> u32 = "kt_start"
+    fn trace_state() -> u32 = "kt_state"
+    fn trace_level(path: [u8]) -> u32 = "kt_level"
+    fn look_start() -> u32 = "kc_start"
+    fn look_running() -> u32 = "kc_running"
+    fn look_left() -> u32 = "kc_left"
+    fn look_changes() -> u32 = "kc_changes"
+    fn look_first(key: u64) = "kc_first"
+    fn inside_text(key: u64, which: u32, mut out: [u8]) -> u64 = "kc_text"
+    fn inside_number(key: u64, which: u32) -> u64 = "kc_number"
+    fn cover_pixels(key: u64, w: u32, h: u32, mut out: [u8]) -> u32 = "kc_pixels"
+}
+
+pub extern service Mac {
+    fn accept_files() -> u32 = "kw_accept_files"
+    fn over() -> u32 = "kw_over"
+    fn next_drop(mut out: [u8]) -> u64 = "kw_next_drop"
+    fn light() -> u32 = "kw_light"
+    fn keys() -> u32 = "kw_keys"
+    fn remember(name: [u8], value: [u8]) = "kw_remember"
+    fn recall(name: [u8], mut out: [u8]) -> u64 = "kw_recall"
+}
+
+const TEXT_PATH: u32 = 0
+const TEXT_MODEL: u32 = 1
+const TEXT_ERROR: u32 = 2
+
+pub enum Reading { Busy, Failed { why: str }, Done { library: Library } }
+pub enum Sending { Copying { sent: u64 }, Checking, Done, Duplicate, NameTaken, Failed { why: str, again: bool } }
+/// Saving a copy on the Mac, or deleting. `at` is where the copy is on the Mac.
+pub enum Working { Copying { got: u64 }, Checking, Deleting, Done { at: str }, Failed { why: str } }
+
+/// Moving a book. `got` counts reading it and comparing the copy: twice its size in all. `Stays` is
+/// for a book that was read or written on.
+pub enum Moving { Busy { got: u64 }, Done, Stays { why: str }, Failed { why: str, again: bool } }
+
+/// Removing extra copies. `got` counts reading the copy that stays and comparing the others.
+/// `differ` and `read` count the ones that stay. `removed` can be more than 0 when it failed.
+pub enum Cleaning { Busy { got: u64 }, Done { removed: u64, differ: u64, read: u64 }, Failed { why: str, again: bool, removed: u64 } }
+
+/// Finding out which books were read on the Kindle. `Aside` when something else needed it.
+pub enum Tracing { Busy, Done, Aside, Stopped }
+
+/// The text that `fill` wrote, which also says how long it is.
+fn text_of(buf: Vec<u8>, n: u64) -> str { std.text.from_utf8_slice(buf.view_of()[0..std.num.min(n, buf.len())]) ?? "" }
+
+fn text(which: u32, i: u32) -> str needs { Kindle } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let n = Kindle.text(which, i, mut buf)
+    text_of(buf, n)
+}
+
+fn calibre_text() -> str needs { Kindle } {
+    let none: Vec<u8> = []
+    let n = Kindle.calibre(mut none)
+    if n == 0 { return "[]" }
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0)
+    let _ = Kindle.calibre(mut buf)
+    std.text.from_utf8_slice(buf.view_of()) ?? "[]"
+}
+
+fn inside_text(key: u64, which: u32, mut buf: Vec<u8>) -> str needs { Kindle } {
+    let n = Kindle.inside_text(key, which, mut buf)
+    if n == 0 { "" } else { text_of(buf, n) }
+}
+
+/// The text of a file that `fill` copies out: first asked for its length, then for the text.
+fn moving_text() -> str needs { Kindle } {
+    let none: Vec<u8> = []
+    let n = Kindle.move_notes(mut none)
+    if n == 0 { return "" }
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0)
+    let _ = Kindle.move_notes(mut buf)
+    text_of(buf, n)
+}
+
+fn pairs_text() -> str needs { Kindle } {
+    let none: Vec<u8> = []
+    let n = Kindle.clean_pairs(mut none)
+    if n == 0 { return "" }
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0)
+    let _ = Kindle.clean_pairs(mut buf)
+    text_of(buf, n)
+}
+
+/// A move that was not finished: the book as calibre_key() names it, where to, and its size.
+pub struct Unfinished { book: str, there: str, size: str }
+
+/// Reads lines of "where to, where from, size". The newest comes first.
+fn moves_in(notes: str) -> Vec<Unfinished> {
+    let out: Vec<Unfinished> = []
+    for line in notes.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() == 3 { out.push(Unfinished { book: "${lower(parts[1])}|${parts[2]}", there: own(parts[0]), size: own(parts[2]) }) }
+    }
+    out
+}
+
+/// Reads lines of "one, other, size" about files that were compared and differ.
+fn pairs_in(notes: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in notes.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() == 3 { out.push(apart_key(parts[0], parts[1], std.num.parse_u64(parts[2]) ?? 0u64)) }
+    }
+    out
+}
+
+/// The folder of a path: "documents/Kids" for "documents/Kids/Tale.epub".
+pub fn parent_of(path: str) -> str {
+    let name = file_name(path)
+    if path.len() > name.len() { own(path[0..path.len() - name.len() - 1]) } else { "" }
+}
+
+/// Where the unfinished move of this book was going, or nothing.
+fn goes_to(moves: Vec<Unfinished>, book: str) -> str {
+    for m in moves { if m.book == book { return parent_of(m.there) } }
+    ""
+}
+
+/// A book in Deleted Books on this Mac. `file` is there; `path` is where it was on the Kindle, when
+/// that is known. `when` puts them in order, and `time` is 1421 for 14:21.
+pub struct Deleted { file: str, path: str, book: Book, when: u64, day: u32, time: u32 }
+
+/// Reads one line of the list of deleted books.
+fn deleted_of(line: str, folder: str, day: u32, time: u32, when: u64, key: u64, cover: bool) -> Option<Deleted> {
+    let parts = line.split("\t")
+    if parts.len() != 7 { return .None }
+    let path = own(parts[4])
+    let size = std.num.parse_u64(parts[1]) ?? 0u64
+    // Without a note, its own name is all there is.
+    let from = if path.is_empty() { "documents/Downloads/${parts[0]}" } else { own(path) }
+    let book = Book.new(Found { path: from, size, key, day }, .None, Inside { title: own(parts[5]), author: own(parts[6]), cover })
+    // The title the window showed when it was deleted.
+    if !parts[5].is_empty() { book.title = own(parts[5]); book.author = own(parts[6]) }
+    .Some(Deleted { file: "$folder/${parts[0]}", path, book, when, day, time })
+}
+
+fn hex(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i).to_u64()
+        n = n * 16 + (if c >= 97 { c - 87 } else { c - 48 })
+    }
+    n
+}
+
+fn deleted_now() -> Vec<Deleted> needs { Kindle } {
+    let out: Vec<Deleted> = []
+    let none: Vec<u8> = []
+    let n = Kindle.deleted_list(mut none)
+    if n == 0 { return out }
+    // A little more room, for a book added in between.
+    let buf: Vec<u8> = Vec.filled<u8>(n + 8192, 0)
+    let all = text_of(buf, Kindle.deleted_list(mut buf))
+    let place: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let folder = text_of(place, Kindle.deleted_folder(mut place))
+    for line in all.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() != 7 { continue }
+        let when = std.num.parse_u64(parts[2]) ?? 0u64
+        let key = hex(parts[3])
+        if deleted_of(line, folder, Kindle.clock(when, 0), Kindle.clock(when, 1), when, key, key > 0 && Kindle.inside_number(key, 0) == 1) is .Some(d) { out.push(move d) }
+    }
+    out.sort_by { (a: Deleted, b: Deleted) -> Ordering => if a.when == b.when { a.file.cmp(b.file) } else { b.when.cmp(a.when) } }
+    out
+}
+
+/// Whether this file is an incomplete copy whose book is still on the list.
+fn is_part(moves: Vec<Unfinished>, path: str, size: u64) -> bool needs { Kindle } {
+    for m in moves {
+        if m.there != path || m.size == "$size" { continue }
+        for i in 0..Kindle.count() { if calibre_key(text(TEXT_PATH, i), Kindle.size(i)) == m.book { return true } }
+    }
+    false
+}
+
+/// The current list, with everything known about each book.
+fn library_now() -> Library needs { Kindle } {
+    let known = calibre_index(calibre_text())
+    let moving = moves_in(moving_text())
+    let books: Vec<Book> = []
+    let buf: Vec<u8> = Vec.filled<u8>(1024, 0)
+    for i in 0..Kindle.count() {
+        let path = text(TEXT_PATH, i)
+        let size = Kindle.size(i)
+        // The incomplete copy of an unfinished move is no book. Moving that book again removes it.
+        if is_part(moving, path, size) { continue }
+        let key = Kindle.key(i)
+        let details = try { Option.Some(known.get(calibre_key(path, size))?) } catch { std.NotFound { .. } => Option<Calibre>.None }
+        let inside = Inside {
+            title: inside_text(key, 0, mut buf), author: inside_text(key, 1, mut buf), series: inside_text(key, 2, mut buf)
+            cover: Kindle.inside_number(key, 0) == 1, number: Kindle.inside_number(key, 1).to_u32(), print: Kindle.inside_number(key, 2)
+        }
+        books.push(Book.new(Found { path, size, added: Kindle.added(i), day: Kindle.day(i), key, goes: if moving.is_empty() { "" } else { goes_to(moving, calibre_key(path, size)) }, read: Kindle.trace_level(std.bytes.of_str(path).view_of()) }, details, inside))
+    }
+    Library.counted(Library {
+        model: text(TEXT_MODEL, 0), total: Kindle.total(), free: Kindle.free(), millis: Kindle.millis(), today: Kindle.today(), books, apart: pairs_in(pairs_text())
+        read_day: Kindle.read_day(), read_time: Kindle.read_time()
+    })
+}
+
+fn send_error() -> str needs { Kindle } {
+    let buf: Vec<u8> = Vec.filled<u8>(512, 0)
+    let n = Kindle.send_error(mut buf)
+    text_of(buf, n)
+}
+
+fn work_text(which: u32) -> str needs { Kindle } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let n = Kindle.work_text(which, mut buf)
+    text_of(buf, n)
+}
+
+fn move_error() -> str needs { Kindle } {
+    let buf: Vec<u8> = Vec.filled<u8>(512, 0)
+    let n = Kindle.move_error(mut buf)
+    text_of(buf, n)
+}
+
+fn clean_error() -> str needs { Kindle } {
+    let buf: Vec<u8> = Vec.filled<u8>(512, 0)
+    let n = Kindle.clean_error(mut buf)
+    text_of(buf, n)
+}
+
+fn lines(all: Vec<str>) -> str {
+    let out = ""
+    for x in all { out = if out.is_empty() { own(x) } else { "$out\n$x" } }
+    out
+}
+
+/// What the window needs from a Kindle; tests provide their own. Everything that starts
+/// something says false when the Kindle is busy, so nothing was started: try again shortly.
+pub service Device {
+    /// Whether a Kindle is on USB, locked or not.
+    fn plugged() -> bool
+    /// Loads the list saved last time; false when there is none.
+    fn load() -> bool
+    fn start() -> bool
+    fn poll() -> Reading
+    /// The list as it is now, after a send, a delete or new titles.
+    fn library() -> Library
+    /// Sends a file to `folder`, as "documents/Kids", which `make` makes when it is gone.
+    fn send(path: str, folder: str, name: str, make: bool) -> bool
+    fn sending() -> Sending
+    fn save(path: str, size: u64, to: str) -> bool
+    fn delete(path: str, size: u64, title: str, author: str) -> bool
+    fn working() -> Working
+    /// Moves a book to `folder`, as "documents/Kids". `first` starts a run.
+    fn move_book(b: Book, folder: str, first: bool) -> bool
+    fn moving() -> Moving
+    /// Removes `extras` after comparing them with `keep`. All have `size` bytes. `first` starts a run.
+    fn clean(keep: str, size: u64, extras: Vec<str>, first: bool) -> bool
+    fn cleaning() -> Cleaning
+    /// Looks which of these books were read or written on, for `library()` to tell.
+    fn trace(paths: Vec<str>) -> bool
+    fn tracing() -> Tracing
+    /// Starts fetching covers and titles; 0 when there are none to fetch.
+    fn look() -> u32
+    fn looking() -> bool
+    fn left() -> u32
+    fn changes() -> u32
+    fn has_cover(key: u64) -> bool
+    /// Waits until nothing is using the Kindle, and saves what that changed.
+    fn finish()
+    fn file_size(path: str) -> u64
+    /// The books in Deleted Books on this Mac, the newest first.
+    fn deleted() -> Vec<Deleted>
+    /// Puts one of them in the Mac's Bin.
+    fn bin(file: str) -> bool
+    /// A free name for a copy in a folder on the Mac; empty when there is none.
+    fn fresh_name(folder: str, name: str) -> str
+    /// Where a book waits on the Mac until it is back under its right `name`, whether it really is
+    /// what that name says, and removing it there.
+    fn repair_place(name: str) -> str
+    fn repair_ready(path: str) -> bool
+    fn repair_done(name: str)
+}
+
+pub layer Device.Live: Device needs { Kindle } {
+    fn plugged() -> bool { Kindle.plugged() == 1 }
+    fn load() -> bool { Kindle.load() == 1 }
+    fn start() -> bool { Kindle.start() == 1 }
+    fn poll() -> Reading {
+        match Kindle.state() {
+            2 => { let _ = Kindle.adopt(); .Done { library: library_now() } }
+            3 => .Failed { why: text(TEXT_ERROR, 0) }
+            _ => .Busy
+        }
+    }
+    fn library() -> Library { library_now() }
+    fn send(path: str, folder: str, name: str, make: bool) -> bool {
+        Kindle.send_start(std.bytes.of_str(path).view_of(), std.bytes.of_str(folder).view_of(), std.bytes.of_str(name).view_of(), if make { 1 } else { 0 }) == 1
+    }
+    fn sending() -> Sending {
+        match Kindle.send_state() {
+            1 => .Copying { sent: Kindle.send_sent() }
+            2 => .Checking
+            3 => { let _ = Kindle.send_adopt(); .Done }
+            4 => .Duplicate
+            5 => .NameTaken
+            _ => .Failed { why: send_error(), again: Kindle.send_can_retry() == 1 }
+        }
+    }
+    fn save(path: str, size: u64, to: str) -> bool { Kindle.save(std.bytes.of_str(path).view_of(), size, std.bytes.of_str(to).view_of()) == 1 }
+    fn delete(path: str, size: u64, title: str, author: str) -> bool { Kindle.delete(std.bytes.of_str(path).view_of(), size, std.bytes.of_str(title).view_of(), std.bytes.of_str(author).view_of()) == 1 }
+    fn working() -> Working {
+        match Kindle.work_state() {
+            1 => .Copying { got: Kindle.work_got() }
+            2 => .Checking
+            3 => .Deleting
+            4 => { let _ = Kindle.work_adopt(); .Done { at: work_text(0) } }
+            _ => .Failed { why: work_text(1) }
+        }
+    }
+    fn move_book(b: Book, folder: str, first: bool) -> bool {
+        Kindle.move_start(std.bytes.of_str(b.path).view_of(), b.size, std.bytes.of_str(folder).view_of(), std.bytes.of_str(b.title).view_of(), std.bytes.of_str(b.author).view_of(), std.bytes.of_str(b.series).view_of(), b.number, if first { 1 } else { 0 }) == 1
+    }
+    fn moving() -> Moving {
+        match Kindle.move_state() {
+            1 => .Busy { got: Kindle.move_got() }
+            2 => .Busy { got: Kindle.move_got() }
+            3 => .Busy { got: Kindle.move_got() }
+            4 => { let _ = Kindle.move_adopt(); .Done }
+            6 => .Stays { why: move_error() }
+            _ => .Failed { why: move_error(), again: Kindle.move_can_retry() == 1 }
+        }
+    }
+    fn clean(keep: str, size: u64, extras: Vec<str>, first: bool) -> bool {
+        Kindle.clean_start(std.bytes.of_str(keep).view_of(), size, std.bytes.of_str(lines(extras)).view_of(), if first { 1 } else { 0 }) == 1
+    }
+    fn cleaning() -> Cleaning {
+        match Kindle.clean_state() {
+            1 => .Busy { got: Kindle.clean_got() }
+            2 => { let removed = Kindle.clean_adopt().to_u64(); .Done { removed, differ: Kindle.clean_stay(0).to_u64(), read: Kindle.clean_stay(1).to_u64() } }
+            _ => { let removed = Kindle.clean_adopt().to_u64(); .Failed { why: clean_error(), again: Kindle.clean_can_retry() == 1, removed } }
+        }
+    }
+    fn trace(paths: Vec<str>) -> bool { Kindle.trace_start(std.bytes.of_str(lines(paths)).view_of()) == 1 }
+    fn tracing() -> Tracing {
+        match Kindle.trace_state() { 1 => .Busy, 2 => .Done, 4 => .Aside, _ => .Stopped }
+    }
+    fn look() -> u32 { Kindle.look_start() }
+    fn looking() -> bool { Kindle.look_running() == 1 }
+    fn left() -> u32 { Kindle.look_left() }
+    fn changes() -> u32 { Kindle.look_changes() }
+    fn has_cover(key: u64) -> bool { Kindle.inside_number(key, 0) == 1 }
+    fn finish() {
+        let _ = Kindle.finish()
+        // What ended while quitting still goes on the saved list. Each does nothing if it wasn't done.
+        let _ = Kindle.send_adopt()
+        let _ = Kindle.work_adopt()
+        let _ = Kindle.move_adopt()
+        let _ = Kindle.clean_adopt()
+    }
+    fn file_size(path: str) -> u64 { Kindle.file_size(std.bytes.of_str(path).view_of()) }
+    fn deleted() -> Vec<Deleted> { deleted_now() }
+    fn bin(file: str) -> bool { Kindle.bin(std.bytes.of_str(file_name(file)).view_of()) == 1 }
+    fn fresh_name(folder: str, name: str) -> str {
+        let buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+        let n = Kindle.fresh_name(std.bytes.of_str(folder).view_of(), std.bytes.of_str(name).view_of(), mut buf)
+        text_of(buf, n)
+    }
+    fn repair_place(name: str) -> str {
+        let buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+        let n = Kindle.repair_place(std.bytes.of_str(name).view_of(), mut buf)
+        text_of(buf, n)
+    }
+    fn repair_ready(path: str) -> bool { Kindle.repair_ready(std.bytes.of_str(path).view_of()) == 1 }
+    fn repair_done(name: str) { let _ = Kindle.repair_done(std.bytes.of_str(name).view_of()) }
+}
