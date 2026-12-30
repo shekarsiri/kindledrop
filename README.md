@@ -1,5 +1,7 @@
 # KindleDrop
 
+[![BloodPkg](https://bloodpkg.org/badge/shekarsiri/kindledrop.svg)](https://bloodpkg.org/pkg/shekarsiri/kindledrop/)
+
 A native Mac app for the books on a Kindle Scribe connected by USB, written in the [Blood programming language](https://blood-lang.org). Browse them by cover, send new ones, sort them into folders, clean up duplicates, and delete books with a way back.
 
 **[Download KindleDrop for Mac](https://github.com/shekarsiri/kindledrop/releases/latest/download/KindleDrop.dmg)** (1.3 MB, Apple silicon, macOS 26 or newer). macOS asks for one extra step the first time, see [Install](#install).
